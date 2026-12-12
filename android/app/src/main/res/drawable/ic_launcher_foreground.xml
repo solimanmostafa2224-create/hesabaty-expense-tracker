@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stylized dark-emerald wallet body -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M29,34C29,30.69 31.69,28 35,28H73C76.31,28 79,30.69 79,34V74C79,77.31 76.31,80 73,80H35C31.69,80 29,77.31 29,74V34Z" />
+    <!-- Inner dark card accent -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M34,37C34,34.79 35.79,33 38,33H70C72.21,33 74,34.79 74,37V71C74,73.21 72.21,75 70,75H38C35.79,75 34,73.21 34,71V37Z" />
+    <!-- Wallet clasp / coin tab -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M58,48H76C78.21,48 80,49.79 80,52V56C80,58.21 78.21,60 76,60H58C54.69,60 52,57.31 52,54C52,50.69 54.69,48 58,48Z" />
+    <!-- White dot inside clasp -->
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M58,54m-2.5,0a2.5,2.5 0 1,0 5,0a2.5,2.5 0 1,0 -5,0" />
+    <!-- Balance bars -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M40,43H56V46H40Z" />
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M40,63H64V66H40Z" />
+</vector>
