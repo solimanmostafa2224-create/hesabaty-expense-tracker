@@ -446,7 +446,7 @@ class SettingsScreen extends ConsumerWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'حساباتي (Hesabaty) • v1.0.0',
+                            'حساباتي (Hesabaty) • v1.1.0',
                             style: TextStyle(
                               fontWeight: FontWeight.w800,
                               color: AppColors.textPrimary,

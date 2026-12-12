@@ -4,22 +4,35 @@ import 'package:material_ui/material_ui.dart';
 import '../core/theme.dart';
 import 'wallet_model.dart';
 
-/// Expense categories tailored for personal spending, IOU tracking, and charity.
+/// Expense and lending categories split into two scopes:
+/// - Spending scope: [personal], [others], [charity]
+/// - Lending scope: [loan]
+///
+/// NOTE: Enum order is preserved (`personal=0`, `others=1`, `charity=2`, `loan=3`)
+/// for backward compatibility with existing Hive boxes.
 enum ExpenseType {
   personal,
   others,
   charity,
+  loan,
 }
 
 extension ExpenseTypeX on ExpenseType {
+  bool get isSpendingScope =>
+      this == ExpenseType.personal || this == ExpenseType.others;
+
+  bool get isLendingScope => this == ExpenseType.loan;
+
   String get arabicName {
     switch (this) {
       case ExpenseType.personal:
         return 'مصروف شخصي';
       case ExpenseType.others:
-        return 'لشخص آخر';
+        return 'لشخص آخر / غرض آخر';
       case ExpenseType.charity:
         return 'صدقة / مساعدة';
+      case ExpenseType.loan:
+        return 'سلف';
     }
   }
 
@@ -31,6 +44,8 @@ extension ExpenseTypeX on ExpenseType {
         return 'لشخص آخر';
       case ExpenseType.charity:
         return 'صدقة';
+      case ExpenseType.loan:
+        return 'سلف';
     }
   }
 
@@ -39,9 +54,11 @@ extension ExpenseTypeX on ExpenseType {
       case ExpenseType.personal:
         return AppColors.rose;
       case ExpenseType.others:
-        return AppColors.sky;
+        return AppColors.violet;
       case ExpenseType.charity:
         return AppColors.amber;
+      case ExpenseType.loan:
+        return AppColors.sky;
     }
   }
 
@@ -50,9 +67,11 @@ extension ExpenseTypeX on ExpenseType {
       case ExpenseType.personal:
         return Icons.shopping_bag_rounded;
       case ExpenseType.others:
-        return Icons.people_alt_rounded;
+        return Icons.category_rounded;
       case ExpenseType.charity:
         return Icons.volunteer_activism_rounded;
+      case ExpenseType.loan:
+        return Icons.handshake_rounded;
     }
   }
 
@@ -64,7 +83,7 @@ extension ExpenseTypeX on ExpenseType {
   }
 }
 
-/// Core expense transaction stored in Hive.
+/// Core expense or loan transaction stored in Hive.
 class TransactionModel {
   const TransactionModel({
     required this.id,
@@ -154,6 +173,66 @@ class TransactionModel {
   }
 }
 
+/// Timestamped partial or full loan repayment received from a debtor.
+class LoanCollectionRecord {
+  const LoanCollectionRecord({
+    required this.id,
+    required this.personName,
+    required this.amount,
+    required this.walletType,
+    required this.dateTime,
+    this.note,
+  });
+
+  final String id;
+  final String personName;
+  final double amount;
+  final WalletType walletType;
+  final DateTime dateTime;
+  final String? note;
+
+  LoanCollectionRecord copyWith({
+    String? id,
+    String? personName,
+    double? amount,
+    WalletType? walletType,
+    DateTime? dateTime,
+    String? note,
+  }) {
+    return LoanCollectionRecord(
+      id: id ?? this.id,
+      personName: personName ?? this.personName,
+      amount: amount ?? this.amount,
+      walletType: walletType ?? this.walletType,
+      dateTime: dateTime ?? this.dateTime,
+      note: note ?? this.note,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return <String, dynamic>{
+      'id': id,
+      'personName': personName,
+      'amount': amount,
+      'walletType': walletType.name,
+      'dateTime': dateTime.toIso8601String(),
+      'note': note,
+    };
+  }
+
+  factory LoanCollectionRecord.fromJson(Map<String, dynamic> json) {
+    return LoanCollectionRecord(
+      id: json['id'] as String? ?? '',
+      personName: json['personName'] as String? ?? '',
+      amount: (json['amount'] as num?)?.toDouble() ?? 0.0,
+      walletType: WalletTypeX.fromKey(json['walletType'] as String?),
+      dateTime: DateTime.tryParse(json['dateTime'] as String? ?? '') ??
+          DateTime.now(),
+      note: json['note'] as String?,
+    );
+  }
+}
+
 class ExpenseTypeAdapter extends TypeAdapter<ExpenseType> {
   @override
   final int typeId = 2;
@@ -221,5 +300,44 @@ class TransactionModelAdapter extends TypeAdapter<TransactionModel> {
       ..write(obj.settledAt)
       ..writeByte(9)
       ..write(obj.settledWalletType);
+  }
+}
+
+class LoanCollectionRecordAdapter extends TypeAdapter<LoanCollectionRecord> {
+  @override
+  final int typeId = 5;
+
+  @override
+  LoanCollectionRecord read(BinaryReader reader) {
+    final numOfFields = reader.readByte();
+    final fields = <int, dynamic>{
+      for (int i = 0; i < numOfFields; i++) reader.readByte(): reader.read(),
+    };
+    return LoanCollectionRecord(
+      id: fields[0] as String? ?? '',
+      personName: fields[1] as String? ?? '',
+      amount: (fields[2] as num?)?.toDouble() ?? 0.0,
+      walletType: fields[3] as WalletType? ?? WalletType.cash,
+      dateTime: fields[4] as DateTime? ?? DateTime.now(),
+      note: fields[5] as String?,
+    );
+  }
+
+  @override
+  void write(BinaryWriter writer, LoanCollectionRecord obj) {
+    writer
+      ..writeByte(6)
+      ..writeByte(0)
+      ..write(obj.id)
+      ..writeByte(1)
+      ..write(obj.personName)
+      ..writeByte(2)
+      ..write(obj.amount)
+      ..writeByte(3)
+      ..write(obj.walletType)
+      ..writeByte(4)
+      ..write(obj.dateTime)
+      ..writeByte(5)
+      ..write(obj.note);
   }
 }

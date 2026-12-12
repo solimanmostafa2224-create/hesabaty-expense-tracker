@@ -12,6 +12,7 @@ class ParsedExpenseDraft {
     required this.walletType,
     required this.expenseType,
     this.personName,
+    this.isCollection = false,
     this.rawClause = '',
   });
 
@@ -20,6 +21,7 @@ class ParsedExpenseDraft {
   final WalletType walletType;
   final ExpenseType expenseType;
   final String? personName;
+  final bool isCollection;
   final String rawClause;
 
   ParsedExpenseDraft copyWith({
@@ -29,6 +31,7 @@ class ParsedExpenseDraft {
     ExpenseType? expenseType,
     String? personName,
     bool clearPersonName = false,
+    bool? isCollection,
     String? rawClause,
   }) {
     return ParsedExpenseDraft(
@@ -37,12 +40,14 @@ class ParsedExpenseDraft {
       walletType: walletType ?? this.walletType,
       expenseType: expenseType ?? this.expenseType,
       personName: clearPersonName ? null : (personName ?? this.personName),
+      isCollection: isCollection ?? this.isCollection,
       rawClause: rawClause ?? this.rawClause,
     );
   }
 }
 
-/// Rule-based NLP/Regex parser tailored for Egyptian Arabic spoken expenses.
+/// Rule-based NLP/Regex parser tailored for Egyptian Arabic spoken expenses,
+/// lending (`سلف`), and collections (`تحصيل`).
 class EgyptianVoiceParser {
   EgyptianVoiceParser._();
 
@@ -60,6 +65,15 @@ class EgyptianVoiceParser {
     'حاسبت',
     'سحبت',
     'سلفت',
+    'سلف',
+    'سلفة',
+    'تحصيل',
+    'حصلت',
+    'استلمت',
+    'قبضت',
+    'رجعلي',
+    'رجعتلي',
+    'سددلي',
     'كلفني',
     'اتغديت',
     'فطرت',
@@ -112,6 +126,9 @@ class EgyptianVoiceParser {
     'لمبه',
     'لوازم',
     'لبس',
+    'لحد',
+    'لشخص',
+    'لغيري',
     'للسوبر',
     'للبيت',
     'للشغل',
@@ -265,8 +282,6 @@ class EgyptianVoiceParser {
       final idx = eastern.indexOf(ch);
       if (idx != -1) {
         buffer.write(western[idx]);
-      } else if (ch == '٫' || ch == '،') {
-        buffer.write(ch);
       } else {
         buffer.write(ch);
       }
@@ -327,7 +342,8 @@ class EgyptianVoiceParser {
         continue;
       }
 
-      final prefix = (stripped != null && _singleWordNumber(t) == null) ? 'ب' : '';
+      final prefix =
+          (stripped != null && _singleWordNumber(t) == null) ? 'ب' : '';
       var total = firstVal;
       var j = i + 1;
 
@@ -406,14 +422,22 @@ class EgyptianVoiceParser {
         .replaceAll(RegExp(r'(?:[،,؛;\n]|(?<!\d)\.(?!\d))+'), ' | ')
         .replaceAll(RegExp(r'\s+(?:وبعدين|وكمان|بعدها|كمان)\s+'), ' | ');
 
-    // 2. Split on `و` before known Egyptian spending verbs.
+    // 2. Split on `و` before "<Person> رجعلي/سددلي/استلف"
+    s = s.replaceAllMapped(
+      RegExp(
+        r'\s+و\s*([\u0621-\u064A]+\s+(?:رجعلي|رجع\s+لي|رجعتلي|سددلي|استلف|دفعلي))(?=\s|$)',
+      ),
+      (m) => ' | ${m.group(1)}',
+    );
+
+    // 3. Split on `و` before known Egyptian spending/lending/collection verbs.
     final verbsAlternation = _spendingVerbs.map(RegExp.escape).join('|');
     s = s.replaceAllMapped(
       RegExp('\\s+و\\s*($verbsAlternation)(?=\\s)'),
       (m) => ' | ${m.group(1)}',
     );
 
-    // 3. Split on `و` followed by `بـ? <number>` or `<number> جنيه`.
+    // 4. Split on `و` followed by `بـ? <number>` or `<number> جنيه`.
     s = s.replaceAllMapped(
       RegExp(r'\s+و\s*(بـ?\s*\d+|\d+\s*(?:جنيه|جنية|ج\.م))'),
       (m) => ' | ${m.group(1)}',
@@ -425,8 +449,7 @@ class EgyptianVoiceParser {
         .where((e) => e.isNotEmpty)
         .toList();
 
-    // 4. If a single clause still contains multiple separate prices
-    // (e.g. "قهوة ب 30 شاي ب 15"), split after each price unit.
+    // 5. If a single clause still contains multiple separate prices, split after each price unit.
     final result = <String>[];
     final priceBoundary = RegExp(
       r'(?:بـ?\s*\d+(?:\.\d+)?\s*(?:جنيه|جنية|ج\.م|ج(?=\s|$))?|\d+(?:\.\d+)?\s*(?:جنيه|جنية|ج\.م))',
@@ -471,6 +494,7 @@ class EgyptianVoiceParser {
       amountMatch: amountInfo.matchedText,
       expenseType: classification.type,
       personName: classification.personName,
+      isCollection: classification.isCollection,
     );
 
     return ParsedExpenseDraft(
@@ -479,6 +503,7 @@ class EgyptianVoiceParser {
       walletType: wallet,
       expenseType: classification.type,
       personName: classification.personName,
+      isCollection: classification.isCollection,
       rawClause: clause,
     );
   }
@@ -507,7 +532,8 @@ class EgyptianVoiceParser {
     }
 
     // Priority 3: Fallback numeric token (skipping known org numbers like 57357 if another number exists)
-    final allNumbers = RegExp(r'(?<!\d)(\d+(?:\.\d+)?)(?!\d)').allMatches(clause).toList();
+    final allNumbers =
+        RegExp(r'(?<!\d)(\d+(?:\.\d+)?)(?!\d)').allMatches(clause).toList();
     if (allNumbers.isEmpty) return null;
 
     for (final m in allNumbers.reversed) {
@@ -521,13 +547,16 @@ class EgyptianVoiceParser {
   }
 
   static WalletType? _detectWallet(String clause) {
-    if (RegExp(r'إنستاباي|انستاباي|إنستا باي|انستا باي|instapay|بنك|فيزا|كارت|تحويل بنكي',
-            caseSensitive: false)
-        .hasMatch(clause)) {
+    if (RegExp(
+      r'إنستاباي|انستاباي|إنستا باي|انستا باي|instapay|بنك|فيزا|كارت|تحويل بنكي',
+      caseSensitive: false,
+    ).hasMatch(clause)) {
       return WalletType.instapay;
     }
-    if (RegExp(r'فودافون|فودافون كاش|محفظة|محفظه|vodafone', caseSensitive: false)
-        .hasMatch(clause)) {
+    if (RegExp(
+      r'فودافون|فودافون كاش|محفظة|محفظه|vodafone',
+      caseSensitive: false,
+    ).hasMatch(clause)) {
       return WalletType.vodafoneCash;
     }
     if (RegExp(r'كاش|نقدي|نقدا').hasMatch(clause)) {
@@ -537,32 +566,110 @@ class EgyptianVoiceParser {
   }
 
   static _Classification _classifyClause(String clause) {
-    // 1. Charity check first ("اديت واحد غلبان..." is Charity, not IOU).
+    // 1. Collection check ("تحصيل من أحمد 200", "أحمد رجعلي 200", "استلمت من سارة 150")
+    final collectionFromMatch = RegExp(
+      r'(?:تحصيل|حصلت|استلمت|قبضت)\s+(?:من\s+)?([\u0621-\u064A]+)',
+    ).firstMatch(clause);
+    if (collectionFromMatch != null) {
+      final candidate = collectionFromMatch.group(1)!;
+      if (!_isBlockedPersonWord(candidate)) {
+        return _Classification(
+          ExpenseType.loan,
+          candidate,
+          isCollection: true,
+        );
+      }
+    }
+
+    final returnedByPersonMatch = RegExp(
+      r'([\u0621-\u064A]+)\s+(?:رجعلي|رجع\s+لي|رجعتلي|سددلي|سدد|اداني|أداني|دفعلي)(?=\s|$)',
+    ).firstMatch(clause);
+    if (returnedByPersonMatch != null) {
+      final candidate = returnedByPersonMatch.group(1)!;
+      if (!_isBlockedPersonWord(candidate)) {
+        return _Classification(
+          ExpenseType.loan,
+          candidate,
+          isCollection: true,
+        );
+      }
+    }
+
+    if (RegExp(r'(?:^|\s)(?:تحصيل|رجعلي|رجعتلي|سددلي)(?=\s|$)')
+        .hasMatch(clause)) {
+      final afterKeyword = RegExp(
+        r'(?:تحصيل|رجعلي|رجعتلي|سددلي)\s+(?:من\s+)?([\u0621-\u064A]+)',
+      ).firstMatch(clause);
+      final person = afterKeyword != null &&
+              !_isBlockedPersonWord(afterKeyword.group(1)!)
+          ? afterKeyword.group(1)!
+          : null;
+      return _Classification(ExpenseType.loan, person, isCollection: true);
+    }
+
+    // 2. Charity check ("اديت واحد غلبان..." is Charity).
     for (final kw in _charityKeywords) {
       if (clause.contains(kw)) {
         return const _Classification(ExpenseType.charity, null);
       }
     }
 
-    // 2. Explicit IOU cues: عشان / علشان / بتاع / لحساب / بدل / سلفت
-    final explicitPersonRegex = RegExp(
-      r'(?:عشان|علشان|بتاع|بتاعة|بتوع|لحساب|بدل|مكان|سلفت|سلفة\s+لـ?|سلفه\s+لـ?)\s+([\u0621-\u064A]+)',
+    // 3. Dedicated Lending Scope (`سلف`): "سلفت أحمد 500" / "سلف لمحمد 200"
+    final lentToMatch = RegExp(
+      r'(?:سلفت|سلف|سلفة|سلفه|قرض|دين)\s+(?:لـ?\s*)?([\u0621-\u064A]+)',
+    ).firstMatch(clause);
+    if (lentToMatch != null) {
+      var candidate = lentToMatch.group(1)!;
+      if (candidate.startsWith('ل') &&
+          candidate.length >= 3 &&
+          !_nonPersonLWords.contains(candidate) &&
+          !candidate.startsWith('لل')) {
+        candidate = candidate.substring(1);
+      }
+      if (!_isBlockedPersonWord(candidate)) {
+        return _Classification(ExpenseType.loan, candidate);
+      }
+    }
+
+    final borrowedMatch = RegExp(
+      r'([\u0621-\u064A]+)\s+(?:استلف|اخد\s+سلف|أخد\s+سلف)(?=\s|$)',
+    ).firstMatch(clause);
+    if (borrowedMatch != null) {
+      final candidate = borrowedMatch.group(1)!;
+      if (!_isBlockedPersonWord(candidate)) {
+        return _Classification(ExpenseType.loan, candidate);
+      }
+    }
+
+    if (RegExp(r'(?:^|\s)(?:سلفت|سلف|سلفة|سلفه|قرض)(?=\s|$)').hasMatch(clause)) {
+      return const _Classification(ExpenseType.loan, null);
+    }
+
+    // 4. Other / Misc Spending Scope (`لشخص آخر / غرض آخر` - NO debt created):
+    // e.g. "جبت حاجة لحد ب 50", "جبت طلبات لأحمد ب 50", "أوردر عشان كريم"
+    if (RegExp(r'(?:^|\s)(?:لحد|لشخص|لغيري|غرض\s+آخر|غرض\s+تاني)(?=\s|$)')
+        .hasMatch(clause)) {
+      return const _Classification(ExpenseType.others, null);
+    }
+
+    final explicitOtherPersonRegex = RegExp(
+      r'(?:عشان|علشان|بتاع|بتاعة|بتوع|لحساب|بدل|مكان)\s+([\u0621-\u064A]+)',
     );
-    final explicitMatch = explicitPersonRegex.firstMatch(clause);
-    if (explicitMatch != null) {
-      final candidate = explicitMatch.group(1)!;
+    final explicitOtherMatch = explicitOtherPersonRegex.firstMatch(clause);
+    if (explicitOtherMatch != null) {
+      final candidate = explicitOtherMatch.group(1)!;
       if (!_isBlockedPersonWord(candidate)) {
         return _Classification(ExpenseType.others, candidate);
       }
     }
 
-    // 3. Prefix "لـ" / "ل" attached to a person's name (e.g. "لأحمد", "لمحمد").
+    // Prefix "لـ" / "ل" attached to a person's name without lending keywords -> ExpenseType.others
     final tokens = clause.split(RegExp(r'\s+'));
     for (final rawToken in tokens) {
       final token = rawToken.replaceAll(RegExp(r'[^\u0621-\u064A]'), '');
       if (token.length < 3) continue;
       if (_nonPersonLWords.contains(token)) continue;
-      if (token.startsWith('لل')) continue; // e.g., للبيت / للشغل
+      if (token.startsWith('لل')) continue;
 
       if (token.startsWith('ل')) {
         final name = token.substring(1);
@@ -605,6 +712,12 @@ class EgyptianVoiceParser {
       'فودافون',
       'انستاباي',
       'إنستاباي',
+      'من',
+      'فلوس',
+      'الفلوس',
+      'سلف',
+      'سلفة',
+      'سلفه',
     };
     return stopWords.contains(word);
   }
@@ -614,7 +727,14 @@ class EgyptianVoiceParser {
     required String amountMatch,
     required ExpenseType expenseType,
     required String? personName,
+    required bool isCollection,
   }) {
+    if (isCollection) {
+      return (personName != null && personName.isNotEmpty)
+          ? 'تحصيل من $personName'
+          : 'تحصيل سلفة';
+    }
+
     var text = clause.replaceFirst(amountMatch, ' ');
 
     // Strip wallet phrases (avoid ASCII \b which doesn't match Arabic word boundaries)
@@ -624,6 +744,13 @@ class EgyptianVoiceParser {
       ),
       ' ',
     );
+
+    if (expenseType == ExpenseType.loan) {
+      if (personName != null && personName.isNotEmpty) {
+        return 'سلفة لـ$personName';
+      }
+      return 'سلفة';
+    }
 
     // Strip leading spending verbs
     final verbsAlt = _spendingVerbs.map(RegExp.escape).join('|');
@@ -645,7 +772,6 @@ class EgyptianVoiceParser {
           ' ',
         );
 
-    // Remove definite article from "من السوبر ماركت" -> "السوبر ماركت" or "سوبر ماركت"
     text = text.replaceFirst(RegExp(r'^\s*(?:من|في)\s+'), '');
     text = text.replaceFirst(RegExp(r'^ال(?=سوبر\s+ماركت)'), '');
     text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -668,7 +794,7 @@ class EgyptianVoiceParser {
       if (text.isEmpty && personName != null) {
         return 'مدفوعات لـ$personName';
       }
-      return text.isEmpty ? 'مدفوعات للغير' : text;
+      return text.isEmpty ? 'لشخص آخر' : text;
     }
 
     return text.isEmpty ? 'مصروف' : text;
@@ -682,9 +808,10 @@ class _AmountMatch {
 }
 
 class _Classification {
-  const _Classification(this.type, this.personName);
+  const _Classification(this.type, this.personName, {this.isCollection = false});
   final ExpenseType type;
   final String? personName;
+  final bool isCollection;
 }
 
 /// Result of microphone permission + speech recognizer initialization.

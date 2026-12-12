@@ -204,10 +204,10 @@ class _SummaryScreenState extends ConsumerState<SummaryScreen> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: _SummaryStatCard(
-                      title: 'مدفوعات للغير - مستردة',
-                      amount: summary.othersTotal,
+                      title: 'السلف الممنوحة (فلوس ليا)',
+                      amount: summary.loansTotal,
                       color: AppColors.sky,
-                      icon: ExpenseType.others.icon,
+                      icon: ExpenseType.loan.icon,
                     ),
                   ),
                 ],

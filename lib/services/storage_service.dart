@@ -7,13 +7,15 @@ import 'package:uuid/uuid.dart';
 import '../models/transaction_model.dart';
 import '../models/wallet_model.dart';
 
-/// Indexed Hive persistence layer for wallets, transactions, funds, and metadata.
+/// Indexed Hive persistence layer for wallets, transactions, funds,
+/// loan collection payments, and metadata.
 class StorageService {
   StorageService({Uuid? uuid}) : _uuid = uuid ?? const Uuid();
 
   static const String walletsBoxName = 'wallets_box';
   static const String transactionsBoxName = 'transactions_box';
   static const String fundsBoxName = 'funds_box';
+  static const String loanCollectionsBoxName = 'loan_collections_box';
   static const String metaBoxName = 'meta_box';
 
   static const String _keyLastBackupAt = 'last_backup_at';
@@ -27,6 +29,7 @@ class StorageService {
   late Box<WalletModel> _walletsBox;
   late Box<TransactionModel> _transactionsBox;
   late Box<FundRecord> _fundsBox;
+  late Box<LoanCollectionRecord> _loanCollectionsBox;
   late Box<dynamic> _metaBox;
 
   bool _initialized = false;
@@ -40,6 +43,9 @@ class StorageService {
       Hive.registerAdapter(TransactionModelAdapter());
     }
     if (!Hive.isAdapterRegistered(4)) Hive.registerAdapter(FundRecordAdapter());
+    if (!Hive.isAdapterRegistered(5)) {
+      Hive.registerAdapter(LoanCollectionRecordAdapter());
+    }
   }
 
   /// Initializes Hive and opens all boxes.
@@ -58,6 +64,8 @@ class StorageService {
     _walletsBox = await Hive.openBox<WalletModel>(walletsBoxName);
     _transactionsBox = await Hive.openBox<TransactionModel>(transactionsBoxName);
     _fundsBox = await Hive.openBox<FundRecord>(fundsBoxName);
+    _loanCollectionsBox =
+        await Hive.openBox<LoanCollectionRecord>(loanCollectionsBoxName);
     _metaBox = await Hive.openBox<dynamic>(metaBoxName);
 
     await _ensureDefaultWallets();
@@ -87,6 +95,7 @@ class StorageService {
     await _walletsBox.close();
     await _transactionsBox.close();
     await _fundsBox.close();
+    await _loanCollectionsBox.close();
     await _metaBox.close();
     _initialized = false;
   }
@@ -114,6 +123,13 @@ class StorageService {
   /// Returns all fund addition records sorted newest-first.
   List<FundRecord> getAllFundRecords() {
     final list = _fundsBox.values.toList(growable: false);
+    list.sort((a, b) => b.dateTime.compareTo(a.dateTime));
+    return list;
+  }
+
+  /// Returns all loan collection payments sorted newest-first.
+  List<LoanCollectionRecord> getAllLoanCollections() {
+    final list = _loanCollectionsBox.values.toList(growable: false);
     list.sort((a, b) => b.dateTime.compareTo(a.dateTime));
     return list;
   }
@@ -167,6 +183,11 @@ class StorageService {
     final cleanPerson = (personName != null && personName.trim().isNotEmpty)
         ? personName.trim()
         : null;
+    final storedPerson = (expenseType == ExpenseType.loan ||
+            expenseType == ExpenseType.others)
+        ? cleanPerson
+        : null;
+
     final tx = TransactionModel(
       id: id ?? _uuid.v4(),
       amount: amount,
@@ -174,21 +195,21 @@ class StorageService {
       walletType: walletType,
       dateTime: dateTime ?? DateTime.now(),
       expenseType: expenseType,
-      personName: expenseType == ExpenseType.others ? cleanPerson : null,
+      personName: storedPerson,
       isSettled: false,
     );
 
     await _transactionsBox.put(tx.id, tx);
     await _adjustWalletBalance(tx.walletType, -tx.amount);
 
-    if (tx.expenseType == ExpenseType.others && tx.personName != null) {
+    if (tx.expenseType == ExpenseType.loan && tx.personName != null) {
       await _rememberPerson(tx.personName!);
     }
 
     return tx;
   }
 
-  /// Adds multiple transactions in one batch (e.g., from voice input).
+  /// Adds multiple transactions in one batch.
   Future<List<TransactionModel>> addTransactionsBatch(
     List<TransactionModel> drafts,
   ) async {
@@ -216,9 +237,7 @@ class StorageService {
     await _transactionsBox.delete(id);
     await _adjustWalletBalance(existing.walletType, existing.amount);
 
-    if (existing.expenseType == ExpenseType.others &&
-        existing.isSettled &&
-        existing.settledWalletType != null) {
+    if (existing.isSettled && existing.settledWalletType != null) {
       await _adjustWalletBalance(
         existing.settledWalletType!,
         -existing.amount,
@@ -231,63 +250,56 @@ class StorageService {
   Future<void> restoreTransaction(TransactionModel tx) async {
     await _transactionsBox.put(tx.id, tx);
     await _adjustWalletBalance(tx.walletType, -tx.amount);
-    if (tx.expenseType == ExpenseType.others &&
-        tx.isSettled &&
-        tx.settledWalletType != null) {
+    if (tx.isSettled && tx.settledWalletType != null) {
       await _adjustWalletBalance(tx.settledWalletType!, tx.amount);
     }
   }
 
-  /// Marks an IOU transaction as settled and credits [receivingWallet]
-  /// WITHOUT incrementing [WalletModel.totalAdded] (not counted as new income).
-  Future<void> settleIou(String transactionId, WalletType receivingWallet) async {
-    final existing = _transactionsBox.get(transactionId);
-    if (existing == null ||
-        existing.expenseType != ExpenseType.others ||
-        existing.isSettled) {
-      return;
-    }
+  /// Records a partial or full loan repayment (`تحصيل`) from [personName] into
+  /// [receivingWallet], crediting the wallet balance WITHOUT inflating [WalletModel.totalAdded].
+  Future<LoanCollectionRecord> collectLoanPayment({
+    required String personName,
+    required double amount,
+    required WalletType receivingWallet,
+    String? note,
+    DateTime? dateTime,
+    String? id,
+  }) async {
+    final cleanPerson = personName.trim().isEmpty
+        ? 'شخص غير محدد'
+        : personName.trim();
+    final cleanNote =
+        (note != null && note.trim().isNotEmpty) ? note.trim() : null;
 
-    final settled = existing.copyWith(
-      isSettled: true,
-      settledAt: DateTime.now(),
-      settledWalletType: receivingWallet,
+    final record = LoanCollectionRecord(
+      id: id ?? _uuid.v4(),
+      personName: cleanPerson,
+      amount: amount,
+      walletType: receivingWallet,
+      dateTime: dateTime ?? DateTime.now(),
+      note: cleanNote,
     );
-    await _transactionsBox.put(transactionId, settled);
-    await _adjustWalletBalance(receivingWallet, existing.amount);
+
+    await _loanCollectionsBox.put(record.id, record);
+    await _adjustWalletBalance(receivingWallet, amount);
+    await _rememberPerson(cleanPerson);
+    return record;
   }
 
-  /// Settles all unsettled IOU items belonging to [personKey] into [receivingWallet].
-  Future<double> settleAllForPerson(
-    String personKey,
-    WalletType receivingWallet,
-  ) async {
-    final normalizedTarget = personKey.trim();
-    var settledTotal = 0.0;
-    final now = DateTime.now();
+  /// Deletes a loan collection record and reverses its wallet credit.
+  Future<LoanCollectionRecord?> deleteLoanCollection(String id) async {
+    final existing = _loanCollectionsBox.get(id);
+    if (existing == null) return null;
 
-    for (final tx in _transactionsBox.values) {
-      if (tx.expenseType != ExpenseType.others || tx.isSettled) continue;
-      final label = (tx.personName != null && tx.personName!.trim().isNotEmpty)
-          ? tx.personName!.trim()
-          : 'شخص غير محدد';
-      if (label == normalizedTarget) {
-        await _transactionsBox.put(
-          tx.id,
-          tx.copyWith(
-            isSettled: true,
-            settledAt: now,
-            settledWalletType: receivingWallet,
-          ),
-        );
-        settledTotal += tx.amount;
-      }
-    }
+    await _loanCollectionsBox.delete(id);
+    await _adjustWalletBalance(existing.walletType, -existing.amount);
+    return existing;
+  }
 
-    if (settledTotal > 0) {
-      await _adjustWalletBalance(receivingWallet, settledTotal);
-    }
-    return settledTotal;
+  /// Restores a previously deleted loan collection record.
+  Future<void> restoreLoanCollection(LoanCollectionRecord record) async {
+    await _loanCollectionsBox.put(record.id, record);
+    await _adjustWalletBalance(record.walletType, record.amount);
   }
 
   Future<void> _adjustWalletBalance(WalletType type, double delta) async {
@@ -367,7 +379,11 @@ class StorageService {
   }
 
   bool get hasAnyLocalData {
-    if (_transactionsBox.isNotEmpty || _fundsBox.isNotEmpty) return true;
+    if (_transactionsBox.isNotEmpty ||
+        _fundsBox.isNotEmpty ||
+        _loanCollectionsBox.isNotEmpty) {
+      return true;
+    }
     for (final w in getAllWallets()) {
       if (w.balance != 0 || w.totalAdded != 0) return true;
     }
@@ -377,7 +393,7 @@ class StorageService {
   /// Exports all application state into a JSON-encodable map.
   Map<String, dynamic> exportBackupPayload() {
     return <String, dynamic>{
-      'schemaVersion': 1,
+      'schemaVersion': 2,
       'app': 'hesabaty',
       'exportedAt': DateTime.now().toIso8601String(),
       'defaultWallet': defaultWallet.name,
@@ -385,6 +401,8 @@ class StorageService {
       'wallets': getAllWallets().map((w) => w.toJson()).toList(),
       'transactions': getAllTransactions().map((t) => t.toJson()).toList(),
       'funds': getAllFundRecords().map((f) => f.toJson()).toList(),
+      'loanCollections':
+          getAllLoanCollections().map((c) => c.toJson()).toList(),
     };
   }
 
@@ -394,7 +412,8 @@ class StorageService {
     return gzip.encode(utf8.encode(jsonString));
   }
 
-  /// Restores wallets, transactions, funds, and metadata from GZip or plain UTF-8 JSON bytes.
+  /// Restores wallets, transactions, funds, loan collections, and metadata
+  /// from GZip or plain UTF-8 JSON bytes (backward-compatible with v1.0.0 backups).
   Future<void> importBackupBytes(List<int> bytes) async {
     if (bytes.isEmpty) {
       throw const FormatException('ملف النسخة الاحتياطية فارغ');
@@ -410,6 +429,8 @@ class StorageService {
     final walletsRaw = decoded['wallets'] as List<dynamic>? ?? const [];
     final txRaw = decoded['transactions'] as List<dynamic>? ?? const [];
     final fundsRaw = decoded['funds'] as List<dynamic>? ?? const [];
+    final collectionsRaw =
+        decoded['loanCollections'] as List<dynamic>? ?? const [];
     final peopleRaw = decoded['knownPeople'] as List<dynamic>? ?? const [];
     final defaultWalletStr = decoded['defaultWallet'] as String?;
 
@@ -438,6 +459,16 @@ class StorageService {
         final f = FundRecord.fromJson(item);
         if (f.id.isNotEmpty) {
           await _fundsBox.put(f.id, f);
+        }
+      }
+    }
+
+    await _loanCollectionsBox.clear();
+    for (final item in collectionsRaw) {
+      if (item is Map<String, dynamic>) {
+        final c = LoanCollectionRecord.fromJson(item);
+        if (c.id.isNotEmpty) {
+          await _loanCollectionsBox.put(c.id, c);
         }
       }
     }

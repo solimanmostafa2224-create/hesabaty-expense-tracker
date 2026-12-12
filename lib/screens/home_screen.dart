@@ -8,11 +8,11 @@ import '../models/transaction_model.dart';
 import '../models/wallet_model.dart';
 import '../providers/hesabaty_providers.dart';
 import '../widgets/add_funds_sheet.dart';
-import '../widgets/settle_iou_sheet.dart';
+import '../widgets/collect_payment_sheet.dart';
 import '../widgets/transaction_tile.dart';
 import '../widgets/voice_expense_sheet.dart';
 
-/// Home tab: total balance, 3 Egyptian wallets, <3s quick-add bar, and recent items.
+/// Home tab: total balance, 3 Egyptian wallets, 4-category quick-add, and recent items.
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
 
@@ -41,7 +41,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Future<void> _submitQuickAdd(WalletType fallbackWallet) async {
     final normalizedAmt = _amountController.text.trim().replaceAll(',', '');
     final amount = double.tryParse(normalizedAmt);
-    final title = _titleController.text.trim();
+    var title = _titleController.text.trim();
+    final personName = _personController.text.trim();
 
     if (amount == null || amount <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -51,16 +52,28 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       return;
     }
 
-    if (title.isEmpty) {
+    if (_selectedExpenseType == ExpenseType.loan && personName.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('اكتب اسم المصروف (مثال: سوبر ماركت)')),
+        const SnackBar(content: Text('اكتب أو اختر اسم الشخص للسلفة')),
       );
       return;
     }
 
+    if (title.isEmpty) {
+      if (_selectedExpenseType == ExpenseType.loan) {
+        title = 'سلفة لـ$personName';
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('اكتب اسم المصروف (مثال: سوبر ماركت)')),
+        );
+        return;
+      }
+    }
+
     final wallet = _selectedWallet ?? fallbackWallet;
-    final personName = _selectedExpenseType == ExpenseType.others
-        ? _personController.text.trim()
+    final storedPerson = (_selectedExpenseType == ExpenseType.loan ||
+            _selectedExpenseType == ExpenseType.others)
+        ? personName
         : null;
 
     await ref.read(hesabatyProvider.notifier).addTransaction(
@@ -68,7 +81,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           title: title,
           walletType: wallet,
           expenseType: _selectedExpenseType,
-          personName: personName,
+          personName: storedPerson,
         );
 
     _amountController.clear();
@@ -104,21 +117,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
-  Future<void> _handleSettle(TransactionModel tx) async {
-    final wallet = await SettleIouSheet.show(
+  Future<void> _handleCollect(
+    TransactionModel tx,
+    double remainingBalance,
+  ) async {
+    final person = (tx.personName != null && tx.personName!.trim().isNotEmpty)
+        ? tx.personName!.trim()
+        : 'شخص غير محدد';
+    await CollectPaymentSheet.show(
       context,
-      title: tx.title,
-      amount: tx.amount,
-    );
-    if (wallet == null || !mounted) return;
-    await ref.read(hesabatyProvider.notifier).settleIou(tx.id, wallet);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'تم استلام ${HesabatyFormatters.formatEgp(tx.amount)} في ${wallet.arabicName}',
-        ),
-      ),
+      personName: person,
+      remainingBalance: remainingBalance,
     );
   }
 
@@ -239,7 +248,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: _TodayMiniPill(
-                      label: 'فلوس ليا (معلقة)',
+                      label: 'فلوس ليا (سلف)',
                       amount: state.totalReceivables,
                       color: AppColors.sky,
                     ),
@@ -311,7 +320,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       ),
                       SizedBox(height: 4),
                       Text(
-                        'ضيف رصيدك الأول وسجل أي مصروف في ثواني بالكتابة أو بالميكروفون.',
+                        'ضيف رصيدك الأول وسجل أي مصروف أو سلفة في ثواني بالكتابة أو بالميكروفون.',
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           fontSize: 12,
@@ -323,14 +332,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 )
               else
                 ...recent.map((tx) {
+                  final remaining = tx.expenseType == ExpenseType.loan
+                      ? state.remainingBalanceForPerson(tx.personName)
+                      : 0.0;
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 8),
                     child: TransactionTile(
                       transaction: tx,
                       onDelete: () => _handleDelete(tx),
-                      onSettle: (tx.expenseType == ExpenseType.others &&
-                              !tx.isSettled)
-                          ? () => _handleSettle(tx)
+                      onCollect: (tx.expenseType == ExpenseType.loan &&
+                              remaining > 0)
+                          ? () => _handleCollect(tx, remaining)
                           : null,
                     ),
                   );
@@ -547,6 +559,10 @@ class _QuickAddCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final showPersonField = selectedExpenseType == ExpenseType.loan ||
+        selectedExpenseType == ExpenseType.others;
+    final isLoan = selectedExpenseType == ExpenseType.loan;
+
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
@@ -561,12 +577,16 @@ class _QuickAddCard extends StatelessWidget {
             children: [
               Icon(Icons.bolt_rounded, color: AppColors.emerald, size: 18),
               SizedBox(width: 6),
-              Text(
-                'إضافة سريعة للمصروف',
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w800,
-                  color: AppColors.textPrimary,
+              Expanded(
+                child: Text(
+                  'إضافة سريعة للمصروف أو السلفة',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.textPrimary,
+                  ),
                 ),
               ),
             ],
@@ -604,72 +624,74 @@ class _QuickAddCard extends StatelessWidget {
                 child: TextField(
                   controller: titleController,
                   textInputAction:
-                      selectedExpenseType == ExpenseType.others
-                          ? TextInputAction.next
-                          : TextInputAction.done,
-                  decoration: const InputDecoration(
-                    labelText: 'البند / الصنف',
-                    hintText: 'سوبر ماركت',
+                      showPersonField ? TextInputAction.next : TextInputAction.done,
+                  decoration: InputDecoration(
+                    labelText: isLoan ? 'السبب / ملاحظة (اختياري)' : 'البند / الصنف',
+                    hintText: isLoan ? 'سلفة شخصية' : 'سوبر ماركت',
                     isDense: true,
                   ),
                   onSubmitted: (_) {
-                    if (selectedExpenseType != ExpenseType.others) {
-                      onSubmit();
-                    }
+                    if (!showPersonField) onSubmit();
                   },
                 ),
               ),
             ],
           ),
           const SizedBox(height: 10),
-          // Category chips
+          // 4 Category chips (2x2 clean grid)
           Row(
-            children: ExpenseType.values.map((type) {
-              final selected = type == selectedExpenseType;
-              return Expanded(
-                child: Padding(
-                  padding: EdgeInsetsDirectional.only(
-                    end: type != ExpenseType.values.last ? 6 : 0,
-                  ),
-                  child: ChoiceChip(
-                    selected: selected,
-                    showCheckmark: false,
-                    label: Center(
-                      child: Text(
-                        type.shortName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    selectedColor: type.color,
-                    backgroundColor: AppColors.background,
-                    labelStyle: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: selected
-                          ? AppColors.background
-                          : AppColors.textPrimary,
-                    ),
-                    side: BorderSide(
-                      color: selected ? type.color : AppColors.border,
-                    ),
-                    visualDensity: VisualDensity.compact,
-                    onSelected: (_) => onExpenseTypeChanged(type),
-                  ),
+            children: [
+              Expanded(
+                child: _CategoryChip(
+                  type: ExpenseType.personal,
+                  selected: selectedExpenseType == ExpenseType.personal,
+                  onTap: () => onExpenseTypeChanged(ExpenseType.personal),
                 ),
-              );
-            }).toList(),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _CategoryChip(
+                  type: ExpenseType.others,
+                  selected: selectedExpenseType == ExpenseType.others,
+                  onTap: () => onExpenseTypeChanged(ExpenseType.others),
+                ),
+              ),
+            ],
           ),
-          if (selectedExpenseType == ExpenseType.others) ...[
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: _CategoryChip(
+                  type: ExpenseType.charity,
+                  selected: selectedExpenseType == ExpenseType.charity,
+                  onTap: () => onExpenseTypeChanged(ExpenseType.charity),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: _CategoryChip(
+                  type: ExpenseType.loan,
+                  selected: selectedExpenseType == ExpenseType.loan,
+                  onTap: () => onExpenseTypeChanged(ExpenseType.loan),
+                ),
+              ),
+            ],
+          ),
+          if (showPersonField) ...[
             const SizedBox(height: 10),
             TextField(
               controller: personController,
               textInputAction: TextInputAction.done,
-              decoration: const InputDecoration(
-                labelText: 'اسم الشخص (اختياري)',
+              decoration: InputDecoration(
+                labelText: isLoan ? 'اسم الشخص *' : 'اسم الشخص (اختياري)',
                 hintText: 'مثال: أحمد',
                 isDense: true,
-                prefixIcon: Icon(Icons.person_outline_rounded, size: 18),
+                prefixIcon: Icon(
+                  isLoan ? Icons.handshake_rounded : Icons.person_outline_rounded,
+                  size: 18,
+                  color: isLoan ? AppColors.sky : AppColors.violet,
+                ),
               ),
               onSubmitted: (_) => onSubmit(),
             ),
@@ -687,9 +709,9 @@ class _QuickAddCard extends StatelessWidget {
                         visualDensity: VisualDensity.compact,
                         label: Text(
                           person,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 11,
-                            color: AppColors.sky,
+                            color: isLoan ? AppColors.sky : AppColors.violet,
                             fontWeight: FontWeight.w700,
                           ),
                         ),
@@ -757,6 +779,56 @@ class _QuickAddCard extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _CategoryChip extends StatelessWidget {
+  const _CategoryChip({
+    required this.type,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final ExpenseType type;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return ChoiceChip(
+      selected: selected,
+      showCheckmark: false,
+      label: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(
+            type.icon,
+            size: 14,
+            color: selected ? AppColors.background : type.color,
+          ),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              type.shortName,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      ),
+      selectedColor: type.color,
+      backgroundColor: AppColors.background,
+      labelStyle: TextStyle(
+        fontSize: 11.5,
+        fontWeight: FontWeight.w700,
+        color: selected ? AppColors.background : AppColors.textPrimary,
+      ),
+      side: BorderSide(
+        color: selected ? type.color : AppColors.border,
+      ),
+      visualDensity: VisualDensity.compact,
+      onSelected: (_) => onTap(),
     );
   }
 }

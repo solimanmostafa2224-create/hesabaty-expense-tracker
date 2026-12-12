@@ -20,31 +20,79 @@ enum SummaryPeriod {
 class PeriodSummary {
   const PeriodSummary({
     required this.personalTotal,
+    required this.purePersonalTotal,
     required this.othersTotal,
+    required this.loansTotal,
     required this.charityTotal,
     required this.remainingBalance,
     required this.items,
   });
 
+  /// Combined regular spending scope (`personal` + `others`), excluding `loan` and `charity`.
   final double personalTotal;
+  final double purePersonalTotal;
   final double othersTotal;
+  final double loansTotal;
   final double charityTotal;
   final double remainingBalance;
   final List<TransactionModel> items;
 }
 
-/// Grouped IOU items for a single person.
+/// Kind of entry in a person's lending & collection history.
+enum LedgerEntryKind {
+  loan,
+  collection,
+}
+
+/// Unified chronological entry in a person's loan ledger.
 @immutable
-class PersonIouGroup {
-  const PersonIouGroup({
+class PersonLedgerEntry {
+  const PersonLedgerEntry({
+    required this.id,
+    required this.kind,
+    required this.amount,
+    required this.walletType,
+    required this.dateTime,
+    required this.title,
+    this.note,
+    this.collectionRecord,
+    this.loanTransaction,
+  });
+
+  final String id;
+  final LedgerEntryKind kind;
+  final double amount;
+  final WalletType walletType;
+  final DateTime dateTime;
+  final String title;
+  final String? note;
+  final LoanCollectionRecord? collectionRecord;
+  final TransactionModel? loanTransaction;
+}
+
+/// Aggregated lending & partial collection state for one person.
+@immutable
+class PersonLoanAccount {
+  const PersonLoanAccount({
     required this.personName,
-    required this.items,
-    required this.totalOwed,
+    required this.totalLent,
+    required this.totalCollected,
+    required this.remainingBalance,
+    required this.history,
+    required this.latestActivityAt,
   });
 
   final String personName;
-  final List<TransactionModel> items;
-  final double totalOwed;
+  final double totalLent;
+  final double totalCollected;
+  final double remainingBalance;
+  final List<PersonLedgerEntry> history;
+  final DateTime latestActivityAt;
+
+  bool get isFullySettled => remainingBalance <= 0.005 && totalLent > 0;
+
+  double get progressRatio =>
+      totalLent <= 0 ? 0.0 : (totalCollected / totalLent).clamp(0.0, 1.0);
 }
 
 /// Immutable state snapshot exposed by [HesabatyNotifier].
@@ -54,6 +102,7 @@ class HesabatyState {
     required this.wallets,
     required this.transactions,
     required this.funds,
+    required this.loanCollections,
     required this.knownPeople,
     required this.defaultWallet,
     required this.autoBackupEnabled,
@@ -65,6 +114,7 @@ class HesabatyState {
   final List<WalletModel> wallets;
   final List<TransactionModel> transactions;
   final List<FundRecord> funds;
+  final List<LoanCollectionRecord> loanCollections;
   final List<String> knownPeople;
   final WalletType defaultWallet;
   final bool autoBackupEnabled;
@@ -90,66 +140,163 @@ class HesabatyState {
     );
   }
 
-  /// Active unsettled IOUs marked as [ExpenseType.others].
-  List<TransactionModel> get unsettledIous => transactions
-      .where((t) => t.expenseType == ExpenseType.others && !t.isSettled)
-      .toList(growable: false);
+  /// All lending accounts aggregated by person (`ExpenseType.loan` + `loanCollections`).
+  List<PersonLoanAccount> get allPersonLoanAccounts {
+    final lentMap = <String, double>{};
+    final collectedMap = <String, double>{};
+    final historyMap = <String, List<PersonLedgerEntry>>{};
+    final latestMap = <String, DateTime>{};
 
-  /// Settled IOUs history.
-  List<TransactionModel> get settledIous => transactions
-      .where((t) => t.expenseType == ExpenseType.others && t.isSettled)
-      .toList(growable: false);
+    void touchLatest(String key, DateTime dt) {
+      final prev = latestMap[key];
+      if (prev == null || dt.isAfter(prev)) {
+        latestMap[key] = dt;
+      }
+    }
 
-  double get totalReceivables =>
-      unsettledIous.fold<double>(0.0, (sum, t) => sum + t.amount);
-
-  /// Unsettled IOUs grouped by person name, sorted by highest owed.
-  List<PersonIouGroup> get iousGroupedByPerson {
-    final grouped = <String, List<TransactionModel>>{};
-    for (final tx in unsettledIous) {
+    for (final tx in transactions) {
+      if (tx.expenseType != ExpenseType.loan) continue;
       final name = (tx.personName != null && tx.personName!.trim().isNotEmpty)
           ? tx.personName!.trim()
           : 'شخص غير محدد';
-      grouped.putIfAbsent(name, () => <TransactionModel>[]).add(tx);
+      lentMap[name] = (lentMap[name] ?? 0.0) + tx.amount;
+      touchLatest(name, tx.dateTime);
+      historyMap.putIfAbsent(name, () => <PersonLedgerEntry>[]).add(
+            PersonLedgerEntry(
+              id: tx.id,
+              kind: LedgerEntryKind.loan,
+              amount: tx.amount,
+              walletType: tx.walletType,
+              dateTime: tx.dateTime,
+              title: tx.title,
+              loanTransaction: tx,
+            ),
+          );
+
+      // Legacy v1.0.0 full-settled flag support if ever present on a loan.
+      if (tx.isSettled) {
+        final settledTime = tx.settledAt ?? tx.dateTime;
+        collectedMap[name] = (collectedMap[name] ?? 0.0) + tx.amount;
+        touchLatest(name, settledTime);
+        historyMap[name]!.add(
+          PersonLedgerEntry(
+            id: '${tx.id}_settled',
+            kind: LedgerEntryKind.collection,
+            amount: tx.amount,
+            walletType: tx.settledWalletType ?? tx.walletType,
+            dateTime: settledTime,
+            title: 'تحصيل سلفة',
+          ),
+        );
+      }
     }
 
-    final result = grouped.entries.map((entry) {
-      final total = entry.value.fold<double>(0.0, (sum, t) => sum + t.amount);
-      return PersonIouGroup(
-        personName: entry.key,
-        items: entry.value,
-        totalOwed: total,
-      );
-    }).toList();
+    for (final col in loanCollections) {
+      final name = col.personName.trim().isEmpty
+          ? 'شخص غير محدد'
+          : col.personName.trim();
+      collectedMap[name] = (collectedMap[name] ?? 0.0) + col.amount;
+      touchLatest(name, col.dateTime);
+      historyMap.putIfAbsent(name, () => <PersonLedgerEntry>[]).add(
+            PersonLedgerEntry(
+              id: col.id,
+              kind: LedgerEntryKind.collection,
+              amount: col.amount,
+              walletType: col.walletType,
+              dateTime: col.dateTime,
+              title: 'تحصيل دفعة',
+              note: col.note,
+              collectionRecord: col,
+            ),
+          );
+    }
 
-    result.sort((a, b) => b.totalOwed.compareTo(a.totalOwed));
-    return result;
+    final accounts = <PersonLoanAccount>[];
+    for (final name in historyMap.keys) {
+      final totalLent = lentMap[name] ?? 0.0;
+      final totalCollected = collectedMap[name] ?? 0.0;
+      final rawRemaining = totalLent - totalCollected;
+      final remaining = rawRemaining <= 0.005 ? 0.0 : rawRemaining;
+
+      final entries = historyMap[name]!
+        ..sort((a, b) => b.dateTime.compareTo(a.dateTime));
+
+      accounts.add(
+        PersonLoanAccount(
+          personName: name,
+          totalLent: totalLent,
+          totalCollected: totalCollected,
+          remainingBalance: remaining,
+          history: List<PersonLedgerEntry>.unmodifiable(entries),
+          latestActivityAt: latestMap[name] ?? DateTime.now(),
+        ),
+      );
+    }
+    return accounts;
   }
 
-  /// Computes personal, others, charity, and remaining balance for `[start, end]`.
+  /// People who currently owe money (`remainingBalance > 0`), sorted highest owed first.
+  List<PersonLoanAccount> get activeLoanAccounts {
+    final active = allPersonLoanAccounts
+        .where((a) => !a.isFullySettled && a.remainingBalance > 0)
+        .toList();
+    active.sort((a, b) => b.remainingBalance.compareTo(a.remainingBalance));
+    return active;
+  }
+
+  /// People whose loans are completely settled (`0 ج.م` remaining), newest settled first.
+  List<PersonLoanAccount> get settledLoanAccounts {
+    final settled =
+        allPersonLoanAccounts.where((a) => a.isFullySettled).toList();
+    settled.sort((a, b) => b.latestActivityAt.compareTo(a.latestActivityAt));
+    return settled;
+  }
+
+  double get totalReceivables =>
+      activeLoanAccounts.fold<double>(0.0, (sum, a) => sum + a.remainingBalance);
+
+  int get activeDebtorsCount => activeLoanAccounts.length;
+
+  /// Lookup remaining balance for a specific person name (0 if none).
+  double remainingBalanceForPerson(String? personName) {
+    if (personName == null || personName.trim().isEmpty) return 0.0;
+    final clean = personName.trim();
+    for (final account in activeLoanAccounts) {
+      if (account.personName == clean) return account.remainingBalance;
+    }
+    return 0.0;
+  }
+
+  /// Computes personal spending (`personal + others`), loans (`loan`),
+  /// charity (`charity`), and remaining balance for `[start, end]`.
   PeriodSummary summaryForRange(DateTime start, DateTime end) {
     final items = transactions.where((tx) {
       return !tx.dateTime.isBefore(start) && !tx.dateTime.isAfter(end);
     }).toList(growable: false);
 
-    var personal = 0.0;
+    var purePersonal = 0.0;
     var others = 0.0;
+    var loans = 0.0;
     var charity = 0.0;
 
     for (final tx in items) {
       switch (tx.expenseType) {
         case ExpenseType.personal:
-          personal += tx.amount;
+          purePersonal += tx.amount;
         case ExpenseType.others:
           others += tx.amount;
+        case ExpenseType.loan:
+          loans += tx.amount;
         case ExpenseType.charity:
           charity += tx.amount;
       }
     }
 
     return PeriodSummary(
-      personalTotal: personal,
+      personalTotal: purePersonal + others,
+      purePersonalTotal: purePersonal,
       othersTotal: others,
+      loansTotal: loans,
       charityTotal: charity,
       remainingBalance: totalBalance,
       items: items,
@@ -160,6 +307,7 @@ class HesabatyState {
     List<WalletModel>? wallets,
     List<TransactionModel>? transactions,
     List<FundRecord>? funds,
+    List<LoanCollectionRecord>? loanCollections,
     List<String>? knownPeople,
     WalletType? defaultWallet,
     bool? autoBackupEnabled,
@@ -173,6 +321,7 @@ class HesabatyState {
       wallets: wallets ?? this.wallets,
       transactions: transactions ?? this.transactions,
       funds: funds ?? this.funds,
+      loanCollections: loanCollections ?? this.loanCollections,
       knownPeople: knownPeople ?? this.knownPeople,
       defaultWallet: defaultWallet ?? this.defaultWallet,
       autoBackupEnabled: autoBackupEnabled ?? this.autoBackupEnabled,
@@ -211,6 +360,7 @@ class HesabatyNotifier extends Notifier<HesabatyState> {
       wallets: _storage.getAllWallets(),
       transactions: _storage.getAllTransactions(),
       funds: _storage.getAllFundRecords(),
+      loanCollections: _storage.getAllLoanCollections(),
       knownPeople: _storage.knownPeople,
       defaultWallet: _storage.defaultWallet,
       autoBackupEnabled: _storage.autoBackupEnabled,
@@ -261,14 +411,25 @@ class HesabatyNotifier extends Notifier<HesabatyState> {
     final now = DateTime.now();
     for (var i = 0; i < drafts.length; i++) {
       final d = drafts[i];
-      await _storage.addTransaction(
-        amount: d.amount,
-        title: d.title,
-        walletType: d.walletType,
-        expenseType: d.expenseType,
-        personName: d.personName,
-        dateTime: now.add(Duration(milliseconds: i)),
-      );
+      final timestamp = now.add(Duration(milliseconds: i));
+      if (d.isCollection) {
+        await _storage.collectLoanPayment(
+          personName: d.personName ?? 'شخص غير محدد',
+          amount: d.amount,
+          receivingWallet: d.walletType,
+          note: d.title.isEmpty ? null : d.title,
+          dateTime: timestamp,
+        );
+      } else {
+        await _storage.addTransaction(
+          amount: d.amount,
+          title: d.title,
+          walletType: d.walletType,
+          expenseType: d.expenseType,
+          personName: d.personName,
+          dateTime: timestamp,
+        );
+      }
     }
     state = _readFromStorage(isSyncing: state.isSyncing);
   }
@@ -284,18 +445,31 @@ class HesabatyNotifier extends Notifier<HesabatyState> {
     state = _readFromStorage(isSyncing: state.isSyncing);
   }
 
-  Future<void> settleIou(String transactionId, WalletType receivingWallet) async {
-    await _storage.settleIou(transactionId, receivingWallet);
+  Future<LoanCollectionRecord> collectLoanPayment({
+    required String personName,
+    required double amount,
+    required WalletType receivingWallet,
+    String? note,
+  }) async {
+    final record = await _storage.collectLoanPayment(
+      personName: personName,
+      amount: amount,
+      receivingWallet: receivingWallet,
+      note: note,
+    );
     state = _readFromStorage(isSyncing: state.isSyncing);
+    return record;
   }
 
-  Future<double> settleAllForPerson(
-    String personName,
-    WalletType receivingWallet,
-  ) async {
-    final total = await _storage.settleAllForPerson(personName, receivingWallet);
+  Future<LoanCollectionRecord?> deleteLoanCollection(String id) async {
+    final removed = await _storage.deleteLoanCollection(id);
     state = _readFromStorage(isSyncing: state.isSyncing);
-    return total;
+    return removed;
+  }
+
+  Future<void> restoreLoanCollection(LoanCollectionRecord record) async {
+    await _storage.restoreLoanCollection(record);
+    state = _readFromStorage(isSyncing: state.isSyncing);
   }
 
   Future<void> setDefaultWallet(WalletType wallet) async {

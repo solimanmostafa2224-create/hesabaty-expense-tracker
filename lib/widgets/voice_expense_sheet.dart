@@ -10,8 +10,8 @@ import '../models/wallet_model.dart';
 import '../providers/hesabaty_providers.dart';
 import '../services/voice_parser_service.dart';
 
-/// Egyptian Arabic voice-to-expense modal sheet with live recognition,
-/// manual Egyptian dialect text fallback, and editable parsed confirmation.
+/// Egyptian Arabic voice-to-expense/loan/collection modal sheet with live
+/// recognition, manual text fallback, and editable parsed confirmation.
 class VoiceExpenseSheet extends ConsumerStatefulWidget {
   const VoiceExpenseSheet({super.key});
 
@@ -199,7 +199,7 @@ class _VoiceExpenseSheetState extends ConsumerState<VoiceExpenseSheet> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         const Text(
-                          'إضافة مصاريف بالصوت (مصري)',
+                          'إضافة مصاريف وسلف بالصوت',
                           style: TextStyle(
                             fontSize: 16,
                             fontWeight: FontWeight.w800,
@@ -209,7 +209,7 @@ class _VoiceExpenseSheetState extends ConsumerState<VoiceExpenseSheet> {
                         const SizedBox(height: 2),
                         Text(
                           _statusMessage ??
-                              'مثال: جبت حاجات من السوبر ماركت ب 70 جنيه وطلبات لأحمد ب 50',
+                              'مثال: سلفت أحمد 500 جنيه أو تحصيل من أحمد 200 جنيه',
                           style: TextStyle(
                             fontSize: 12,
                             color: _permanentlyDenied
@@ -238,7 +238,7 @@ class _VoiceExpenseSheetState extends ConsumerState<VoiceExpenseSheet> {
                 decoration: InputDecoration(
                   labelText: 'النص الملتقط (أو اكتب جملة بالعامية)',
                   hintText:
-                      'جبت حاجات من السوبر ماركت ب 70 جنيه وجبت طلبات لأحمد ب 50 واديت واحد غلبان 20',
+                      'جبت حاجة ب 50 وسلفت أحمد 500 جنيه وأحمد رجعلي 200',
                   suffixIcon: IconButton(
                     tooltip: 'تحليل النص',
                     onPressed: () => _reparse(_transcriptController.text),
@@ -253,14 +253,15 @@ class _VoiceExpenseSheetState extends ConsumerState<VoiceExpenseSheet> {
               const SizedBox(height: 14),
               if (_drafts.isNotEmpty) ...[
                 Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      'المعاملات المستخرجة (${_drafts.length})',
-                      style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w800,
-                        color: AppColors.textPrimary,
+                    Expanded(
+                      child: Text(
+                        'المعاملات المستخرجة (${_drafts.length})',
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w800,
+                          color: AppColors.textPrimary,
+                        ),
                       ),
                     ),
                     Text(
@@ -322,7 +323,7 @@ class _VoiceExpenseSheetState extends ConsumerState<VoiceExpenseSheet> {
                     border: Border.all(color: AppColors.border),
                   ),
                   child: const Text(
-                    'لم يتم التعرف على مبلغ واضح بعد. اكتب رقم المبلغ بجانب الصنف (مثال: قهوة ب 30).',
+                    'لم يتم التعرف على مبلغ واضح بعد. اكتب رقم المبلغ بجانب الصنف (مثال: سلفت أحمد 500).',
                     style: TextStyle(
                       fontSize: 12.5,
                       color: AppColors.textSecondary,
@@ -351,7 +352,8 @@ class _EditableDraftCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final categoryColor = draft.expenseType.color;
+    final borderColor =
+        draft.isCollection ? AppColors.emerald : draft.expenseType.color;
 
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
@@ -359,7 +361,7 @@ class _EditableDraftCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: AppColors.background,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: categoryColor.withValues(alpha: 0.45)),
+        border: Border.all(color: borderColor.withValues(alpha: 0.5)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -369,10 +371,12 @@ class _EditableDraftCard extends StatelessWidget {
               Expanded(
                 flex: 3,
                 child: TextFormField(
-                  key: ValueKey('title_${draft.rawClause}_${draft.title}'),
+                  key: ValueKey(
+                    'title_${draft.rawClause}_${draft.isCollection}',
+                  ),
                   initialValue: draft.title,
-                  decoration: const InputDecoration(
-                    labelText: 'البند',
+                  decoration: InputDecoration(
+                    labelText: draft.isCollection ? 'ملاحظة التحصيل' : 'البند',
                     isDense: true,
                   ),
                   onChanged: (v) => onChanged(draft.copyWith(title: v)),
@@ -418,32 +422,63 @@ class _EditableDraftCard extends StatelessWidget {
           Wrap(
             spacing: 6,
             runSpacing: 6,
-            children: ExpenseType.values.map((type) {
-              final selected = type == draft.expenseType;
-              return ChoiceChip(
-                selected: selected,
-                label: Text(type.shortName),
-                selectedColor: type.color,
+            children: [
+              ...ExpenseType.values.map((type) {
+                final selected = !draft.isCollection && type == draft.expenseType;
+                return ChoiceChip(
+                  selected: selected,
+                  label: Text(type.shortName),
+                  selectedColor: type.color,
+                  backgroundColor: AppColors.surface,
+                  labelStyle: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: selected ? AppColors.background : AppColors.textPrimary,
+                  ),
+                  side: BorderSide(
+                    color: selected ? type.color : AppColors.border,
+                  ),
+                  visualDensity: VisualDensity.compact,
+                  onSelected: (_) {
+                    onChanged(
+                      draft.copyWith(
+                        isCollection: false,
+                        expenseType: type,
+                        clearPersonName: type != ExpenseType.loan &&
+                            type != ExpenseType.others,
+                      ),
+                    );
+                  },
+                );
+              }),
+              ChoiceChip(
+                selected: draft.isCollection,
+                label: const Text('تحصيل سلفة'),
+                selectedColor: AppColors.emerald,
                 backgroundColor: AppColors.surface,
                 labelStyle: TextStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w700,
-                  color: selected ? AppColors.background : AppColors.textPrimary,
+                  color: draft.isCollection
+                      ? AppColors.background
+                      : AppColors.emerald,
                 ),
                 side: BorderSide(
-                  color: selected ? type.color : AppColors.border,
+                  color: draft.isCollection
+                      ? AppColors.emerald
+                      : AppColors.border,
                 ),
                 visualDensity: VisualDensity.compact,
                 onSelected: (_) {
                   onChanged(
                     draft.copyWith(
-                      expenseType: type,
-                      clearPersonName: type != ExpenseType.others,
+                      isCollection: true,
+                      expenseType: ExpenseType.loan,
                     ),
                   );
                 },
-              );
-            }).toList(),
+              ),
+            ],
           ),
           const SizedBox(height: 6),
           Wrap(
@@ -470,13 +505,18 @@ class _EditableDraftCard extends StatelessWidget {
               );
             }).toList(),
           ),
-          if (draft.expenseType == ExpenseType.others) ...[
+          if (draft.isCollection ||
+              draft.expenseType == ExpenseType.loan ||
+              draft.expenseType == ExpenseType.others) ...[
             const SizedBox(height: 8),
             TextFormField(
               key: ValueKey('person_${draft.rawClause}_${draft.personName}'),
               initialValue: draft.personName ?? '',
-              decoration: const InputDecoration(
-                labelText: 'اسم الشخص',
+              decoration: InputDecoration(
+                labelText: (draft.isCollection ||
+                        draft.expenseType == ExpenseType.loan)
+                    ? 'اسم الشخص *'
+                    : 'اسم الشخص (اختياري)',
                 hintText: 'مثال: أحمد',
                 isDense: true,
               ),

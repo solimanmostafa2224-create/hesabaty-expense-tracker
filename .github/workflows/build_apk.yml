@@ -59,7 +59,8 @@ jobs:
           if [[ "${{ github.ref }}" == refs/tags/* ]]; then
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            echo "tag=v1.0.0" >> "$GITHUB_OUTPUT"
+            VERSION=$(grep '^version:' pubspec.yaml | sed 's/version:[[:space:]]*//' | cut -d'+' -f1 | tr -d '[:space:]')
+            echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Publish Release APK to GitHub Releases

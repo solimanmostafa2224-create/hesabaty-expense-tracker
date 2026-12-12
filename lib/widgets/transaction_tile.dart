@@ -11,13 +11,13 @@ class TransactionTile extends StatelessWidget {
     super.key,
     required this.transaction,
     this.onDelete,
-    this.onSettle,
+    this.onCollect,
     this.showDate = true,
   });
 
   final TransactionModel transaction;
   final VoidCallback? onDelete;
-  final VoidCallback? onSettle;
+  final VoidCallback? onCollect;
   final bool showDate;
 
   @override
@@ -79,16 +79,13 @@ class TransactionTile extends StatelessWidget {
                       label: transaction.walletType.shortName,
                       color: walletColor,
                     ),
-                    if (transaction.expenseType == ExpenseType.others &&
-                        transaction.personName != null &&
+                    if (transaction.personName != null &&
                         transaction.personName!.isNotEmpty)
                       _MiniBadge(
-                        label: transaction.isSettled
-                            ? '${transaction.personName!} ✓'
-                            : transaction.personName!,
-                        color: transaction.isSettled
-                            ? AppColors.emerald
-                            : AppColors.sky,
+                        label: transaction.personName!,
+                        color: transaction.expenseType == ExpenseType.loan
+                            ? AppColors.sky
+                            : AppColors.violet,
                       ),
                     Text(
                       subtitleTime,
@@ -114,12 +111,11 @@ class TransactionTile extends StatelessWidget {
                   color: categoryColor,
                 ),
               ),
-              if (onSettle != null &&
-                  transaction.expenseType == ExpenseType.others &&
-                  !transaction.isSettled) ...[
+              if (onCollect != null &&
+                  transaction.expenseType == ExpenseType.loan) ...[
                 const SizedBox(height: 4),
                 InkWell(
-                  onTap: onSettle,
+                  onTap: onCollect,
                   borderRadius: BorderRadius.circular(8),
                   child: Container(
                     padding:
@@ -129,7 +125,7 @@ class TransactionTile extends StatelessWidget {
                       borderRadius: BorderRadius.circular(8),
                     ),
                     child: const Text(
-                      'تم الاستلام',
+                      'تحصيل',
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w700,

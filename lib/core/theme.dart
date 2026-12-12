@@ -14,6 +14,7 @@ class AppColors {
   static const Color rose = Color(0xFFF43F5E);
   static const Color sky = Color(0xFF38BDF8);
   static const Color amber = Color(0xFFF59E0B);
+  static const Color violet = Color(0xFFA78BFA);
 
   static const Color textPrimary = Color(0xFFF8FAFC);
   static const Color textSecondary = Color(0xFF94A3B8);

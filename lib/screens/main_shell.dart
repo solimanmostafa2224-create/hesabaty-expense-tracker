@@ -29,8 +29,8 @@ class _MainShellState extends ConsumerState<MainShell> {
 
   @override
   Widget build(BuildContext context) {
-    final unsettledCount = ref.watch(
-      hesabatyProvider.select((s) => s.unsettledIous.length),
+    final activeDebtorsCount = ref.watch(
+      hesabatyProvider.select((s) => s.activeDebtorsCount),
     );
 
     return Scaffold(
@@ -75,17 +75,17 @@ class _MainShellState extends ConsumerState<MainShell> {
             ),
             NavigationDestination(
               icon: Badge(
-                isLabelVisible: unsettledCount > 0,
+                isLabelVisible: activeDebtorsCount > 0,
                 backgroundColor: AppColors.sky,
                 textColor: AppColors.background,
-                label: Text('$unsettledCount'),
+                label: Text('$activeDebtorsCount'),
                 child: const Icon(Icons.people_outline_rounded),
               ),
               selectedIcon: Badge(
-                isLabelVisible: unsettledCount > 0,
+                isLabelVisible: activeDebtorsCount > 0,
                 backgroundColor: AppColors.sky,
                 textColor: AppColors.background,
-                label: Text('$unsettledCount'),
+                label: Text('$activeDebtorsCount'),
                 child: const Icon(Icons.people_alt_rounded),
               ),
               label: 'فلوس ليا',

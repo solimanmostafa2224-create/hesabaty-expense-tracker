@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -23,172 +24,212 @@ void main() {
     }
   });
 
-  test('multi-wallet top-ups, personal deductions, IOUs, and charity tracking',
-      () async {
-    await storage.addFunds(walletType: WalletType.cash, amount: 5000);
-    await storage.addFunds(walletType: WalletType.instapay, amount: 8000);
-    await storage.addFunds(walletType: WalletType.vodafoneCash, amount: 2000);
-
-    final walletsBefore = storage.getAllWallets();
-    final totalBefore =
-        walletsBefore.fold<double>(0.0, (sum, w) => sum + w.balance);
-    expect(totalBefore, 15000);
-
-    // 1. Personal expense from Cash
-    await storage.addTransaction(
-      amount: 70,
-      title: 'سوبر ماركت',
-      walletType: WalletType.cash,
-      expenseType: ExpenseType.personal,
+  HesabatyState buildState(StorageService s) {
+    return HesabatyState(
+      wallets: s.getAllWallets(),
+      transactions: s.getAllTransactions(),
+      funds: s.getAllFundRecords(),
+      loanCollections: s.getAllLoanCollections(),
+      knownPeople: s.knownPeople,
+      defaultWallet: s.defaultWallet,
+      autoBackupEnabled: s.autoBackupEnabled,
     );
+  }
 
-    // 2. Paid for Ahmed (IOU) from InstaPay
-    final ahmedTx = await storage.addTransaction(
-      amount: 50,
-      title: 'طلبات لأحمد',
-      walletType: WalletType.instapay,
-      expenseType: ExpenseType.others,
-      personName: 'أحمد',
-    );
+  test(
+    'expense scopes: others counts in spending without creating debt; loan routes exclusively to lending ledger',
+    () async {
+      await storage.addFunds(walletType: WalletType.cash, amount: 5000);
+      await storage.addFunds(walletType: WalletType.instapay, amount: 8000);
+      await storage.addFunds(walletType: WalletType.vodafoneCash, amount: 2000);
 
-    // 3. Charity from Cash
-    await storage.addTransaction(
-      amount: 20,
-      title: 'مساعدة',
-      walletType: WalletType.cash,
-      expenseType: ExpenseType.charity,
-    );
+      // 1. Personal spending (70)
+      await storage.addTransaction(
+        amount: 70,
+        title: 'سوبر ماركت',
+        walletType: WalletType.cash,
+        expenseType: ExpenseType.personal,
+      );
 
-    final state = HesabatyState(
-      wallets: storage.getAllWallets(),
-      transactions: storage.getAllTransactions(),
-      funds: storage.getAllFundRecords(),
-      knownPeople: storage.knownPeople,
-      defaultWallet: storage.defaultWallet,
-      autoBackupEnabled: storage.autoBackupEnabled,
-    );
+      // 2. Others / Misc spending (50) -> counts in personal spending, NO debt
+      await storage.addTransaction(
+        amount: 50,
+        title: 'حاجة لحد',
+        walletType: WalletType.cash,
+        expenseType: ExpenseType.others,
+      );
 
-    expect(state.walletFor(WalletType.cash).balance, 4910);
-    expect(state.walletFor(WalletType.instapay).balance, 7950);
-    expect(state.totalBalance, 14860);
+      // 3. Dedicated Loan (500 to Ahmed) -> excluded from personal spending, tracked in ledger
+      await storage.addTransaction(
+        amount: 500,
+        title: 'سلفة لأحمد',
+        walletType: WalletType.instapay,
+        expenseType: ExpenseType.loan,
+        personName: 'أحمد',
+      );
 
-    final summary = state.summaryForRange(
-      DateTime(2020),
-      DateTime(2030),
-    );
-    expect(summary.personalTotal, 70);
-    expect(summary.othersTotal, 50);
-    expect(summary.charityTotal, 20);
-    expect(summary.remainingBalance, 14860);
+      // 4. Charity (20)
+      await storage.addTransaction(
+        amount: 20,
+        title: 'مساعدة',
+        walletType: WalletType.cash,
+        expenseType: ExpenseType.charity,
+      );
 
-    // Settle Ahmed's IOU into Vodafone Cash (should NOT increase totalAdded)
-    expect(state.unsettledIous.length, 1);
-    await storage.settleIou(ahmedTx.id, WalletType.vodafoneCash);
+      final state = buildState(storage);
+      expect(state.walletFor(WalletType.cash).balance, 4860);
+      expect(state.walletFor(WalletType.instapay).balance, 7500);
+      expect(state.totalBalance, 14360);
 
-    final afterSettleWallets = storage.getAllWallets();
-    final vfWallet = afterSettleWallets
-        .firstWhere((w) => w.type == WalletType.vodafoneCash);
-    expect(vfWallet.balance, 2050);
-    expect(vfWallet.totalAdded, 2000); // Not counted as new income!
+      final summary = state.summaryForRange(DateTime(2020), DateTime(2030));
+      expect(summary.purePersonalTotal, 70);
+      expect(summary.othersTotal, 50);
+      expect(summary.personalTotal, 120); // personal + others
+      expect(summary.loansTotal, 500);
+      expect(summary.charityTotal, 20);
 
-    final txsAfter = storage.getAllTransactions();
-    final settledTx = txsAfter.firstWhere((t) => t.id == ahmedTx.id);
-    expect(settledTx.isSettled, isTrue);
-    expect(settledTx.settledWalletType, WalletType.vodafoneCash);
-  });
+      expect(state.activeLoanAccounts.length, 1);
+      expect(state.activeLoanAccounts.first.personName, 'أحمد');
+      expect(state.activeLoanAccounts.first.remainingBalance, 500);
+      expect(state.totalReceivables, 500);
+    },
+  );
 
-  test('settleAllForPerson settles multiple items and reverses on delete',
-      () async {
-    await storage.addFunds(walletType: WalletType.cash, amount: 1000);
+  test(
+    'partial debt collection, full settlement, and reversible collection deletion',
+    () async {
+      await storage.addFunds(walletType: WalletType.cash, amount: 1000);
 
-    await storage.addTransaction(
-      amount: 100,
-      title: 'غداء',
-      walletType: WalletType.cash,
-      expenseType: ExpenseType.others,
-      personName: 'كريم',
-    );
-    await storage.addTransaction(
-      amount: 150,
-      title: 'توصيلة',
-      walletType: WalletType.cash,
-      expenseType: ExpenseType.others,
-      personName: 'كريم',
-    );
+      // Lent 500 to أحمد from Cash (Cash -> 500)
+      await storage.addTransaction(
+        amount: 500,
+        title: 'سلفة لأحمد',
+        walletType: WalletType.cash,
+        expenseType: ExpenseType.loan,
+        personName: 'أحمد',
+      );
 
-    final settledTotal =
-        await storage.settleAllForPerson('كريم', WalletType.instapay);
-    expect(settledTotal, 250);
+      // Partial collection: 200 into Vodafone Cash
+      final col1 = await storage.collectLoanPayment(
+        personName: 'أحمد',
+        amount: 200,
+        receivingWallet: WalletType.vodafoneCash,
+        note: 'دفعة أولى',
+      );
 
-    final cashAfter = storage
-        .getAllWallets()
-        .firstWhere((w) => w.type == WalletType.cash);
-    final instaAfter = storage
-        .getAllWallets()
-        .firstWhere((w) => w.type == WalletType.instapay);
-    expect(cashAfter.balance, 750);
-    expect(instaAfter.balance, 250);
-    expect(instaAfter.totalAdded, 0);
+      var state = buildState(storage);
+      expect(state.walletFor(WalletType.vodafoneCash).balance, 200);
+      expect(state.walletFor(WalletType.vodafoneCash).totalAdded, 0);
+      expect(state.activeLoanAccounts.length, 1);
+      expect(state.activeLoanAccounts.first.totalLent, 500);
+      expect(state.activeLoanAccounts.first.totalCollected, 200);
+      expect(state.activeLoanAccounts.first.remainingBalance, 300);
+      expect(state.settledLoanAccounts, isEmpty);
 
-    // Deleting a settled transaction reverses both source deduction & settlement credit
-    final firstTx = storage.getAllTransactions().first;
-    await storage.deleteTransaction(firstTx.id);
-    final cashReverted = storage
-        .getAllWallets()
-        .firstWhere((w) => w.type == WalletType.cash);
-    final instaReverted = storage
-        .getAllWallets()
-        .firstWhere((w) => w.type == WalletType.instapay);
-    expect(cashReverted.balance, 750 + firstTx.amount);
-    expect(instaReverted.balance, 250 - firstTx.amount);
-  });
+      // Full remaining collection: 300 into InstaPay
+      await storage.collectLoanPayment(
+        personName: 'أحمد',
+        amount: 300,
+        receivingWallet: WalletType.instapay,
+        note: 'الباقي',
+      );
 
-  test('compressed JSON backup export and restore round-trips all boxes',
-      () async {
-    await storage.addFunds(
-      walletType: WalletType.cash,
-      amount: 3000,
-      note: 'رصيد بداية',
-    );
-    await storage.addTransaction(
-      amount: 120,
-      title: 'بنزين',
-      walletType: WalletType.cash,
-      expenseType: ExpenseType.personal,
-    );
-    await storage.addTransaction(
-      amount: 80,
-      title: 'مواصلات لعمرو',
-      walletType: WalletType.cash,
-      expenseType: ExpenseType.others,
-      personName: 'عمرو',
-    );
+      state = buildState(storage);
+      expect(state.walletFor(WalletType.instapay).balance, 300);
+      expect(state.walletFor(WalletType.instapay).totalAdded, 0);
+      expect(state.activeLoanAccounts, isEmpty);
+      expect(state.settledLoanAccounts.length, 1);
+      expect(state.settledLoanAccounts.first.remainingBalance, 0);
+      expect(state.settledLoanAccounts.first.isFullySettled, isTrue);
+      expect(state.settledLoanAccounts.first.history.length, 3);
+      expect(state.totalReceivables, 0);
 
-    final compressedBytes = storage.exportCompressedBackupBytes();
-    expect(compressedBytes.length, greaterThan(10));
-    expect(compressedBytes[0], 0x1F);
-    expect(compressedBytes[1], 0x8B);
+      // Deleting the first collection reverses wallet credit and restores 200 debt
+      await storage.deleteLoanCollection(col1.id);
+      state = buildState(storage);
+      expect(state.walletFor(WalletType.vodafoneCash).balance, 0);
+      expect(state.activeLoanAccounts.length, 1);
+      expect(state.activeLoanAccounts.first.remainingBalance, 200);
+    },
+  );
 
-    // Restore into a completely separate Hive box directory
-    final restoreDir = await Directory.systemTemp.createTemp('hesabaty_rest_');
-    await storage.close();
-    final restoredStorage = StorageService();
-    try {
-      await restoredStorage.init(testPath: restoreDir.path);
-      await restoredStorage.importBackupBytes(compressedBytes);
+  test(
+    'v1.1.0 compressed backup round-trip and v1.0.0 backward-compatible restore',
+    () async {
+      await storage.addFunds(
+        walletType: WalletType.cash,
+        amount: 3000,
+        note: 'رصيد بداية',
+      );
+      await storage.addTransaction(
+        amount: 500,
+        title: 'سلفة لعمرو',
+        walletType: WalletType.cash,
+        expenseType: ExpenseType.loan,
+        personName: 'عمرو',
+      );
+      await storage.collectLoanPayment(
+        personName: 'عمرو',
+        amount: 200,
+        receivingWallet: WalletType.instapay,
+        note: 'قسط',
+      );
 
-      final wallets = restoredStorage.getAllWallets();
-      final cash = wallets.firstWhere((w) => w.type == WalletType.cash);
-      expect(cash.balance, 2800);
-      expect(cash.totalAdded, 3000);
-      expect(restoredStorage.getAllTransactions().length, 2);
-      expect(restoredStorage.getAllFundRecords().length, 1);
-      expect(restoredStorage.knownPeople, contains('عمرو'));
-    } finally {
-      await restoredStorage.close();
-      if (await restoreDir.exists()) {
-        await restoreDir.delete(recursive: true);
+      final compressedBytes = storage.exportCompressedBackupBytes();
+      expect(compressedBytes[0], 0x1F);
+      expect(compressedBytes[1], 0x8B);
+
+      final restoreDir = await Directory.systemTemp.createTemp('hesabaty_rest_');
+      await storage.close();
+      final restored = StorageService();
+      try {
+        await restored.init(testPath: restoreDir.path);
+        await restored.importBackupBytes(compressedBytes);
+
+        final state = buildState(restored);
+        expect(state.walletFor(WalletType.cash).balance, 2500);
+        expect(state.walletFor(WalletType.instapay).balance, 200);
+        expect(state.activeLoanAccounts.length, 1);
+        expect(state.activeLoanAccounts.first.remainingBalance, 300);
+
+        // Verify v1.0.0 JSON backup (without loanCollections key) restores cleanly
+        final v1Payload = jsonEncode(<String, dynamic>{
+          'schemaVersion': 1,
+          'wallets': [
+            {
+              'type': 'cash',
+              'balance': 1000.0,
+              'totalAdded': 1000.0,
+              'updatedAt': DateTime.now().toIso8601String(),
+            }
+          ],
+          'transactions': [
+            {
+              'id': 'legacy_1',
+              'amount': 100.0,
+              'title': 'طلبات',
+              'walletType': 'cash',
+              'dateTime': DateTime.now().toIso8601String(),
+              'expenseType': 'others',
+              'personName': 'خالد',
+              'isSettled': false,
+            }
+          ],
+          'funds': [],
+          'knownPeople': ['خالد'],
+        });
+        await restored.importBackupBytes(utf8.encode(v1Payload));
+        final legacyState = buildState(restored);
+        expect(legacyState.walletFor(WalletType.cash).balance, 1000);
+        expect(legacyState.transactions.length, 1);
+        expect(legacyState.loanCollections, isEmpty);
+        expect(legacyState.activeLoanAccounts, isEmpty);
+      } finally {
+        await restored.close();
+        if (await restoreDir.exists()) {
+          await restoreDir.delete(recursive: true);
+        }
       }
-    }
-  });
+    },
+  );
 }

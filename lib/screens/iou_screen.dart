@@ -3,12 +3,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../core/formatters.dart';
 import '../core/theme.dart';
-import '../models/transaction_model.dart';
 import '../models/wallet_model.dart';
 import '../providers/hesabaty_providers.dart';
-import '../widgets/settle_iou_sheet.dart';
+import '../widgets/collect_payment_sheet.dart';
 
-/// Receivables / IOU screen (`فلوس ليا`) grouped by person with one-tap settlement.
+/// People-centric Receivables & Partial Collection Ledger (`فلوس ليا / سلف`).
 class IouScreen extends ConsumerStatefulWidget {
   const IouScreen({super.key});
 
@@ -17,41 +16,34 @@ class IouScreen extends ConsumerStatefulWidget {
 }
 
 class _IouScreenState extends ConsumerState<IouScreen> {
-  bool _showSettledHistory = false;
+  bool _settledSectionExpanded = false;
 
-  Future<void> _settleItem(TransactionModel tx) async {
-    final wallet = await SettleIouSheet.show(
+  Future<void> _openCollectSheet(PersonLoanAccount account) async {
+    await CollectPaymentSheet.show(
       context,
-      title: tx.title,
-      amount: tx.amount,
-    );
-    if (wallet == null || !mounted) return;
-    await ref.read(hesabatyProvider.notifier).settleIou(tx.id, wallet);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'تم استلام ${HesabatyFormatters.formatEgp(tx.amount)} وإضافتها إلى ${wallet.arabicName}',
-        ),
-      ),
+      personName: account.personName,
+      remainingBalance: account.remainingBalance,
     );
   }
 
-  Future<void> _settlePerson(PersonIouGroup group) async {
-    final wallet = await SettleIouSheet.show(
-      context,
-      title: 'كل مستحقات ${group.personName}',
-      amount: group.totalOwed,
-    );
-    if (wallet == null || !mounted) return;
-    final settled = await ref
-        .read(hesabatyProvider.notifier)
-        .settleAllForPerson(group.personName, wallet);
-    if (!mounted) return;
+  Future<void> _handleDeleteCollection(PersonLedgerEntry entry) async {
+    final record = entry.collectionRecord;
+    if (record == null) return;
+
+    final notifier = ref.read(hesabatyProvider.notifier);
+    final removed = await notifier.deleteLoanCollection(record.id);
+    if (removed == null || !mounted) return;
+
+    ScaffoldMessenger.of(context).clearSnackBars();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          'تم تحصيل ${HesabatyFormatters.formatEgp(settled)} من ${group.personName} إلى ${wallet.arabicName}',
+          'تم حذف تحصيل ${HesabatyFormatters.formatEgp(removed.amount)} من ${removed.personName}',
+        ),
+        action: SnackBarAction(
+          label: 'تراجع',
+          textColor: AppColors.emerald,
+          onPressed: () => notifier.restoreLoanCollection(removed),
         ),
       ),
     );
@@ -60,8 +52,8 @@ class _IouScreenState extends ConsumerState<IouScreen> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(hesabatyProvider);
-    final groups = state.iousGroupedByPerson;
-    final settled = state.settledIous;
+    final activeAccounts = state.activeLoanAccounts;
+    final settledAccounts = state.settledLoanAccounts;
 
     return CustomScrollView(
       slivers: [
@@ -70,7 +62,7 @@ class _IouScreenState extends ConsumerState<IouScreen> {
           sliver: SliverList.list(
             children: [
               const Text(
-                'فلوس ليا (المستحقات)',
+                'فلوس ليا / سلف',
                 style: TextStyle(
                   fontSize: 21,
                   fontWeight: FontWeight.w900,
@@ -79,12 +71,12 @@ class _IouScreenState extends ConsumerState<IouScreen> {
               ),
               const SizedBox(height: 4),
               const Text(
-                'أي مبلغ دفعته لحد بيتسجل هنا لحد ما تستلمه ويرجع لمحفظتك.',
+                'متابعة السلف والتحصيل الجزئي أو الكلي لكل شخص مع سجل كامل بالدفعات.',
                 style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
               ),
               const SizedBox(height: 14),
 
-              // Total Receivables Banner
+              // High-contrast Total Receivables Banner
               Container(
                 padding: const EdgeInsets.all(18),
                 decoration: BoxDecoration(
@@ -103,7 +95,7 @@ class _IouScreenState extends ConsumerState<IouScreen> {
                         borderRadius: BorderRadius.circular(14),
                       ),
                       child: const Icon(
-                        Icons.account_balance_wallet_rounded,
+                        Icons.handshake_rounded,
                         color: AppColors.sky,
                         size: 26,
                       ),
@@ -114,7 +106,7 @@ class _IouScreenState extends ConsumerState<IouScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           const Text(
-                            'إجمالي الفلوس اللي ليك بره',
+                            'إجمالي المتبقي ليك بره',
                             style: TextStyle(
                               fontSize: 12.5,
                               color: AppColors.textSecondary,
@@ -144,7 +136,7 @@ class _IouScreenState extends ConsumerState<IouScreen> {
                         border: Border.all(color: AppColors.border),
                       ),
                       child: Text(
-                        '${groups.length} أشخاص',
+                        '${activeAccounts.length} أشخاص',
                         style: const TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
@@ -155,148 +147,82 @@ class _IouScreenState extends ConsumerState<IouScreen> {
                   ],
                 ),
               ),
-              const SizedBox(height: 14),
+              const SizedBox(height: 16),
 
-              // Active vs Settled Toggle
-              Row(
-                children: [
-                  Expanded(
-                    child: ChoiceChip(
-                      selected: !_showSettledHistory,
-                      label: Center(
-                        child: Text(
-                          'مستحقات نشطة (${state.unsettledIous.length})',
+              if (activeAccounts.isEmpty)
+                const _EmptyLedgerState(
+                  icon: Icons.verified_rounded,
+                  title: 'مفيش سلف متبقية حالياً',
+                  subtitle:
+                      'أي مبلغ تسجله كـ "سلف" هيظهر هنا باسم الشخص عشان تتابع تحصيله بسهولة.',
+                )
+              else
+                ...activeAccounts.map(
+                  (account) => _PersonLoanAccountCard(
+                    account: account,
+                    onCollect: () => _openCollectSheet(account),
+                    onDeleteCollection: _handleDeleteCollection,
+                  ),
+                ),
+
+              // Collapsible "تم السداد بالكامل" (Settled) Section
+              if (settledAccounts.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                Material(
+                  color: AppColors.surface,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(18),
+                    side: const BorderSide(color: AppColors.border),
+                  ),
+                  child: Theme(
+                    data: Theme.of(context).copyWith(
+                      dividerColor: Colors.transparent,
+                    ),
+                    child: ExpansionTile(
+                      initiallyExpanded: _settledSectionExpanded,
+                      onExpansionChanged: (expanded) =>
+                          setState(() => _settledSectionExpanded = expanded),
+                      leading: Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: AppColors.emerald.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: const Icon(
+                          Icons.check_circle_rounded,
+                          color: AppColors.emerald,
+                          size: 20,
                         ),
                       ),
-                      selectedColor: AppColors.sky,
-                      backgroundColor: AppColors.surface,
-                      labelStyle: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        fontSize: 12.5,
-                        color: !_showSettledHistory
-                            ? AppColors.background
-                            : AppColors.textPrimary,
+                      title: Text(
+                        'تم السداد بالكامل (${settledAccounts.length})',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 14.5,
+                          color: AppColors.emerald,
+                        ),
                       ),
-                      side: BorderSide(
-                        color: !_showSettledHistory
-                            ? AppColors.sky
-                            : AppColors.border,
+                      subtitle: const Text(
+                        'أشخاص سددوا كامل المبالغ المستحقة عليهم',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: AppColors.textSecondary,
+                        ),
                       ),
-                      onSelected: (_) =>
-                          setState(() => _showSettledHistory = false),
+                      childrenPadding:
+                          const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                      children: settledAccounts
+                          .map(
+                            (account) => _PersonLoanAccountCard(
+                              account: account,
+                              onCollect: null,
+                              onDeleteCollection: _handleDeleteCollection,
+                            ),
+                          )
+                          .toList(),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: ChoiceChip(
-                      selected: _showSettledHistory,
-                      label: Center(
-                        child: Text('تم استلامها (${settled.length})'),
-                      ),
-                      selectedColor: AppColors.emerald,
-                      backgroundColor: AppColors.surface,
-                      labelStyle: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        fontSize: 12.5,
-                        color: _showSettledHistory
-                            ? AppColors.background
-                            : AppColors.textPrimary,
-                      ),
-                      side: BorderSide(
-                        color: _showSettledHistory
-                            ? AppColors.emerald
-                            : AppColors.border,
-                      ),
-                      onSelected: (_) =>
-                          setState(() => _showSettledHistory = true),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-
-              if (!_showSettledHistory) ...[
-                if (groups.isEmpty)
-                  _EmptyIouState(
-                    icon: Icons.verified_rounded,
-                    title: 'مفيش فلوس متعلقة بره',
-                    subtitle:
-                        'كل اللي دفعته للغير تم تحصيله أو لسه مسجلتش مدفوعات لحد.',
-                  )
-                else
-                  ...groups.map((group) {
-                    return _PersonIouCard(
-                      group: group,
-                      onSettlePerson: () => _settlePerson(group),
-                      onSettleItem: _settleItem,
-                    );
-                  }),
-              ] else ...[
-                if (settled.isEmpty)
-                  _EmptyIouState(
-                    icon: Icons.history_rounded,
-                    title: 'لا يوجد سجل مدفوعات مستلمة بعد',
-                    subtitle:
-                        'لما تدوس "تم الاستلام" على أي مبلغ، هيظهر هنا بالتفصيل.',
-                  )
-                else
-                  ...settled.map((tx) {
-                    return Container(
-                      margin: const EdgeInsets.only(bottom: 8),
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: AppColors.surface,
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: AppColors.border),
-                      ),
-                      child: Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.all(8),
-                            decoration: BoxDecoration(
-                              color: AppColors.emerald.withValues(alpha: 0.14),
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: const Icon(
-                              Icons.check_circle_rounded,
-                              color: AppColors.emerald,
-                              size: 20,
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  tx.title,
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w700,
-                                    color: AppColors.textPrimary,
-                                  ),
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  '${tx.personName ?? 'غير محدد'} • استُلم في ${tx.settledWalletType?.shortName ?? tx.walletType.shortName}',
-                                  style: const TextStyle(
-                                    fontSize: 11.5,
-                                    color: AppColors.textSecondary,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          Text(
-                            HesabatyFormatters.formatEgp(tx.amount),
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w800,
-                              color: AppColors.emerald,
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  }),
+                ),
               ],
             ],
           ),
@@ -306,187 +232,275 @@ class _IouScreenState extends ConsumerState<IouScreen> {
   }
 }
 
-class _PersonIouCard extends StatelessWidget {
-  const _PersonIouCard({
-    required this.group,
-    required this.onSettlePerson,
-    required this.onSettleItem,
+class _PersonLoanAccountCard extends StatelessWidget {
+  const _PersonLoanAccountCard({
+    required this.account,
+    required this.onCollect,
+    required this.onDeleteCollection,
   });
 
-  final PersonIouGroup group;
-  final VoidCallback onSettlePerson;
-  final ValueChanged<TransactionModel> onSettleItem;
+  final PersonLoanAccount account;
+  final VoidCallback? onCollect;
+  final ValueChanged<PersonLedgerEntry> onDeleteCollection;
 
   @override
   Widget build(BuildContext context) {
-    final initial = group.personName.isNotEmpty
-        ? group.personName.characters.first
+    final initial = account.personName.isNotEmpty
+        ? account.personName.characters.first
         : '؟';
+    final isSettled = account.isFullySettled;
+    final accent = isSettled ? AppColors.emerald : AppColors.sky;
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: AppColors.surface,
+        color: isSettled ? AppColors.background : AppColors.surface,
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: AppColors.border),
+        border: Border.all(
+          color: isSettled
+              ? AppColors.emerald.withValues(alpha: 0.35)
+              : AppColors.border,
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              CircleAvatar(
-                radius: 20,
-                backgroundColor: AppColors.sky.withValues(alpha: 0.16),
-                child: Text(
-                  initial,
-                  style: const TextStyle(
-                    color: AppColors.sky,
-                    fontWeight: FontWeight.w900,
-                    fontSize: 16,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
                   children: [
-                    Text(
-                      group.personName,
-                      style: const TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w800,
-                        color: AppColors.textPrimary,
+                    CircleAvatar(
+                      radius: 21,
+                      backgroundColor: accent.withValues(alpha: 0.16),
+                      child: Text(
+                        initial,
+                        style: TextStyle(
+                          color: accent,
+                          fontWeight: FontWeight.w900,
+                          fontSize: 16,
+                        ),
                       ),
                     ),
-                    Text(
-                      '${group.items.length} بنود • الإجمالي ${HesabatyFormatters.formatEgp(group.totalOwed)}',
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: AppColors.sky,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (group.items.length > 1)
-                FilledButton(
-                  onPressed: onSettlePerson,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: AppColors.emerald,
-                    foregroundColor: AppColors.background,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    minimumSize: Size.zero,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                  ),
-                  child: const Text(
-                    'استلام الكل',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
-                  ),
-                ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          const Divider(color: AppColors.border, height: 1),
-          const SizedBox(height: 8),
-          ...group.items.map((item) {
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 10,
-                ),
-                decoration: BoxDecoration(
-                  color: AppColors.background,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Row(
-                  children: [
+                    const SizedBox(width: 10),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            item.title,
+                            account.personName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                              fontWeight: FontWeight.w700,
-                              fontSize: 13.5,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w800,
                               color: AppColors.textPrimary,
                             ),
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            '${item.walletType.shortName} • ${HesabatyFormatters.formatArabicDateTime(item.dateTime)}',
-                            style: const TextStyle(
-                              fontSize: 11,
-                              color: AppColors.textMuted,
+                            isSettled
+                                ? 'مسدد بالكامل • ${HesabatyFormatters.formatEgp(account.totalLent)}'
+                                : 'المتبقي: ${HesabatyFormatters.formatEgp(account.remainingBalance)}',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                              color: accent,
                             ),
                           ),
                         ],
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Text(
-                          HesabatyFormatters.formatEgp(item.amount),
-                          style: const TextStyle(
+                    if (!isSettled && onCollect != null)
+                      FilledButton.icon(
+                        onPressed: onCollect,
+                        style: FilledButton.styleFrom(
+                          backgroundColor: AppColors.emerald,
+                          foregroundColor: AppColors.background,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 10,
+                          ),
+                          minimumSize: Size.zero,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                        icon: const Icon(Icons.payments_rounded, size: 17),
+                        label: const Text(
+                          'تحصيل',
+                          style: TextStyle(
+                            fontSize: 13,
                             fontWeight: FontWeight.w800,
-                            color: AppColors.sky,
-                            fontSize: 13.5,
                           ),
                         ),
-                        const SizedBox(height: 4),
-                        OutlinedButton(
-                          onPressed: () => onSettleItem(item),
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: AppColors.emerald,
-                            side: BorderSide(
-                              color: AppColors.emerald.withValues(alpha: 0.6),
-                            ),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 4,
-                            ),
-                            minimumSize: Size.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                          ),
-                          child: const Text(
-                            'تم الاستلام',
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: LinearProgressIndicator(
+                    value: account.progressRatio,
+                    minHeight: 6,
+                    backgroundColor: AppColors.background,
+                    valueColor: AlwaysStoppedAnimation<Color>(
+                      isSettled ? AppColors.emerald : AppColors.sky,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'إجمالي السلف: ${HesabatyFormatters.formatEgp(account.totalLent)}',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: AppColors.textSecondary,
+                          fontWeight: FontWeight.w600,
                         ),
-                      ],
+                      ),
+                    ),
+                    Text(
+                      'المحصّل: ${HesabatyFormatters.formatEgp(account.totalCollected)}',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: AppColors.emerald,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ],
                 ),
+              ],
+            ),
+          ),
+
+          // Expandable per-person history of loans & collections
+          Material(
+            type: MaterialType.transparency,
+            child: Theme(
+              data: Theme.of(context).copyWith(
+                dividerColor: AppColors.border,
               ),
-            );
-          }),
+              child: ExpansionTile(
+                dense: true,
+                tilePadding: const EdgeInsets.symmetric(horizontal: 14),
+                childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                title: Text(
+                  'سجل السلف والتحصيلات (${account.history.length})',
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+                children: account.history.map((entry) {
+                  final isCollection = entry.kind == LedgerEntryKind.collection;
+                  final entryColor =
+                      isCollection ? AppColors.emerald : AppColors.sky;
+
+                  return Container(
+                    margin: const EdgeInsets.only(top: 6),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: isSettled
+                          ? AppColors.surface
+                          : AppColors.background,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: entryColor.withValues(alpha: 0.25),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          isCollection
+                              ? Icons.south_west_rounded
+                              : Icons.north_east_rounded,
+                          color: entryColor,
+                          size: 18,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                isCollection
+                                    ? (entry.note != null &&
+                                            entry.note!.isNotEmpty
+                                        ? 'تحصيل • ${entry.note!}'
+                                        : 'تحصيل دفعة')
+                                    : entry.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppColors.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '${entry.walletType.shortName} • ${HesabatyFormatters.formatArabicDateTime(entry.dateTime)}',
+                                style: const TextStyle(
+                                  fontSize: 10.5,
+                                  color: AppColors.textMuted,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          isCollection
+                              ? '+${HesabatyFormatters.formatEgp(entry.amount)}'
+                              : HesabatyFormatters.formatEgp(entry.amount),
+                          style: TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 12.5,
+                            color: entryColor,
+                          ),
+                        ),
+                        if (isCollection && entry.collectionRecord != null) ...[
+                          const SizedBox(width: 4),
+                          IconButton(
+                            tooltip: 'حذف التحصيل',
+                            visualDensity: VisualDensity.compact,
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(
+                              minWidth: 28,
+                              minHeight: 28,
+                            ),
+                            onPressed: () => onDeleteCollection(entry),
+                            icon: const Icon(
+                              Icons.delete_outline_rounded,
+                              size: 17,
+                              color: AppColors.textMuted,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  );
+                }).toList(),
+              ),
+            ),
+          ),
         ],
       ),
     );
   }
 }
 
-class _EmptyIouState extends StatelessWidget {
-  const _EmptyIouState({
+class _EmptyLedgerState extends StatelessWidget {
+  const _EmptyLedgerState({
     required this.icon,
     required this.title,
     required this.subtitle,
